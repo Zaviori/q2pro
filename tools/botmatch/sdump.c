@@ -1,5 +1,5 @@
 // every trail's samples from ACTION! on, for the movement score:
-// trail frame x y z pitch yaw viewheight weapon shot
+// trail frame x y z pitch yaw viewheight weapon shot file round team
 #include "shared/shared.h"
 #include "shared/mvdpath.h"
 #include <stdio.h>
@@ -21,8 +21,8 @@ int main(int argc, char **argv)
             for (int k = MVP_ACTION_FRAMES; k < tr->count; k++) {
                 const mvp_sample_t *s = &m->samples[tr->first + k];
                 float p = s->pitch * (360.0f / 65536); if (p > 180) p -= 360;
-                printf("%d %d %.1f %.1f %.1f %.1f %.1f %d %d %d\n", id, k, s->origin[0] * 0.125f, s->origin[1] * 0.125f, s->origin[2] * 0.125f,
-                       p, s->yaw * (360.0f / 65536), s->viewheight, s->weapon, s->flags & MVP_SHOT);
+                printf("%d %d %.1f %.1f %.1f %.1f %.1f %d %d %d %d %d %d\n", id, k, s->origin[0] * 0.125f, s->origin[1] * 0.125f, s->origin[2] * 0.125f,
+                       p, s->yaw * (360.0f / 65536), s->viewheight, s->weapon, s->flags & MVP_SHOT, i, tr->round, tr->team);
             }
         }
         MvdPath_Free(m);

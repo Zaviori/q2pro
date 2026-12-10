@@ -84,6 +84,10 @@ static struct {
 	int     plan_until;
 	int     hp, hurt_at;      // its health last frame, and when it last went down
 	int     seen_at;        // when it first played on with an enemy in sight (0: none)
+	int     kick_at;        // a launched double jump: the frame of its second jump
+	int     bad_until;      // a launch it could not make: pieces from there barred till then
+	vec3_t  bad_at;         // where it stood
+	float   kick_top;       // and the height it makes for
 } op_bot[MAX_CLIENTS + 1];
 static void op_shift(edict_t *self, int me, int t, vec3_t out);
 
@@ -214,8 +218,10 @@ static void OP_Load(void)
 	OP_Free();
 	Q_strlcpy(op.map, level.mapname, sizeof(op.map));
 	op.loaded = true;
-	for (int i = 0; i <= MAX_CLIENTS; i++)
+	for (int i = 0; i <= MAX_CLIENTS; i++) {
 		op_bot[i].run = -1;
+		op_bot[i].bad_until = op_bot[i].kick_at = 0;
+	}
 	memset(op_taken_at, 0, sizeof(op_taken_at));
 
 	Q_snprintf(path, sizeof(path), "./%s/%s/nav/%s.openings", *game->string ? game->string : "action", botdir->string, level.mapname);
@@ -1127,6 +1133,13 @@ static void op_let_go(edict_t *self, int me, const char *why)
 	if (getenv("DN_OP"))    // OP temporary
 		gi.dprintf("OPEND %d c%d run %d t %d of %d why %s flow %d\n", (int)level.framenum, me, op_bot[me].run, op_time(op_bot[me].t0), op.runs[op_bot[me].run].n, why, op_bot[me].run >= op.nopen);
 	qboolean was_flow = op_bot[me].run >= op.nopen;
+	if (!strcmp(why, "nolaunch")) {
+		// none from here again for a while: a bot stood on a start took its
+		// pieces up and let them go every frame, 550-750 times, frozen
+		// (10 Dec 2026)
+		VectorCopy(self->s.origin, op_bot[me].bad_at);
+		op_bot[me].bad_until = level.framenum + 3 * HZ;
+	}
 	pl_end(self, me, why);
 	op_bot[me].run = -1;
 	op_bot[me].lost = 0;
@@ -1301,6 +1314,9 @@ static qboolean fl_choose(edict_t *self, int me)
 					if (!op_allowed(self, i))
 						continue;       // too hard a one for its skill
 					const op_frame_t *f = op.runs[i].f;
+					if (level.framenum < op_bot[me].bad_until && fabsf(f[0].o[0] - op_bot[me].bad_at[0]) < 48 &&
+						fabsf(f[0].o[1] - op_bot[me].bad_at[1]) < 48 && fabsf(f[0].o[2] - op_bot[me].bad_at[2]) < 48)
+						continue;       // a launch just failed from here
 					const op_frame_t *fe = &f[op.runs[i].n - 1];
 					float ax = fabsf(f[0].o[0] - self->s.origin[0]), ay = fabsf(f[0].o[1] - self->s.origin[1]), az = fabsf(f[0].o[2] - self->s.origin[2]);
 					if (ax > FL_NEAR_XY || ay > FL_NEAR_XY || az > FL_NEAR_Z)
@@ -1899,6 +1915,8 @@ static void op_track(edict_t *self, const op_run_t *r, int t, int k, const vec3_
 	qboolean jump = he_air && (pk[2] > pt[2] + 4 || !(ft->flags & OPF_GROUND));
 	float off_z = pt[2] - self->s.origin[2];
 	qboolean always = bot_track->value >= 2;
+	if (self->groundentity)
+		op_bot[self - g_edicts].kick_at = 0;      // down: no second jump pending
 	// "bot_airphysics": up in the air the bot flies as a player does -
 	// gravity and the air control of its keys, nothing set. The launch
 	// (velocity set as it leaves the ground with him) is the one
@@ -1912,6 +1930,16 @@ static void op_track(edict_t *self, const op_run_t *r, int t, int k, const vec3_
 			vec3_t pp;
 			op_origin(&r->f[t - 1], pp);
 			rt = (pt[2] - pp[2]) * 10;
+		}
+		{
+			int me = self - g_edicts;
+			if (op_bot[me].kick_at && level.framenum >= op_bot[me].kick_at) {
+				// its own double jump's second jump, as the launch planned it
+				float vz = min(sqrtf(2 * g * max(op_bot[me].kick_top - self->s.origin[2], 0.0f)), self->velocity[2] + 270);
+				if (vz > self->velocity[2])
+					self->velocity[2] = vz;
+				op_bot[me].kick_at = 0;
+			}
 		}
 		if (rk - rt >= 150 && self->velocity[2] < rk && (rt <= 180 && rt >= -100)) {
 			// he jumped again in the air: as the movement would, +270
@@ -1970,15 +1998,30 @@ static void op_track(edict_t *self, const op_run_t *r, int t, int k, const vec3_
 			// up to 480 for the double jumps' 130-up (420 fell short)
 			float need = pl[2] + 6 + 4 - self->s.origin[2];
 			float vz = Q_clipf(sqrtf(2 * g * max(up, need)), 150, 480);
-			// the flight that vz gives, onto a little over his landing (the
+			// no higher than a player's jump ("bot_launch_vz", 300) unless
+			// his was: players leave the ground under 300 up in 97% of their
+			// jumps, the bots launched over it in 15% (to 480, a leap no
+			// player makes); his own second jump in the air is given above
+			float his_vz = (pk[2] - pt[2]) * 10 + g * 0.05f, his_xy = sqrtf((pk[0] - pt[0]) * (pk[0] - pt[0]) + (pk[1] - pt[1]) * (pk[1] - pt[1])) * 10;
+			float vz_cap = max(gi.cvar("bot_launch_vz", "280", 0)->value, his_vz + 30);
+			// higher than that: a double jump, as players make them - off at
+			// 270, the second jump a frame on adding up to 270 more
+			qboolean dbl = vz_cap > 0 && vz > vz_cap;
+			float t1 = (float)max(1, (int)(0.1f * HZ + 0.5f)) / HZ, z1 = 0, v1 = vz;
+			if (dbl) {
+				z1 = 270 * t1 - 0.5f * g * t1 * t1;
+				v1 = min(sqrtf(2 * g * max(vz * vz / (2 * g) - z1, 0.0f)), 540 - g * t1);
+				vz = 270;
+			}
+			// the flight that gives, onto a little over his landing (the
 			// physics runs a few units under an exact arc): if it does not
 			// get up there, or hits anything on the way, or there is no
 			// floor where he landed (shifted to the bot), no launch - the
 			// bots went off roofs on short, clipped arcs (10 Dec 2026)
-			float top = self->s.origin[2] + vz * vz / (2 * g), land_z = pl[2] + 6;
+			float top = dbl ? self->s.origin[2] + z1 + v1 * v1 / (2 * g) : self->s.origin[2] + vz * vz / (2 * g), land_z = pl[2] + 6;
 			qboolean ok = top >= land_z;
 			const char *why = ok ? NULL : "low";
-			float T2 = ok ? vz / g + sqrtf(2 * (top - land_z) / g) : 0;
+			float T2 = !ok ? 0 : dbl ? t1 + v1 / g + sqrtf(2 * (top - land_z) / g) : vz / g + sqrtf(2 * (top - land_z) / g);
 			vec3_t lv = { 0, 0, vz };
 			float hl = 0;
 			if (ok) {
@@ -1989,6 +2032,26 @@ static void op_track(edict_t *self, const op_run_t *r, int t, int k, const vec3_
 				if (!ok)
 					why = "fast";
 			}
+			// across, about as fast as it or he runs ("bot_launch_slack" 60
+			// over the faster): a bot late on his track lunged at 400-1000
+			// u/s for his landing (66% of launches over 400, players' 4%).
+			// It lands short on the same floor instead, and runs on from
+			// there; only where that has no floor is the full reach taken
+			float cur = sqrtf(self->velocity[0] * self->velocity[0] + self->velocity[1] * self->velocity[1]);
+			float xy_cap = max(max(cur, his_xy), 200) + gi.cvar("bot_launch_slack", "60", 0)->value;
+			int tries = ok && gi.cvar("bot_launch_slack", "60", 0)->value >= 0 && hl > xy_cap ? 2 : 1;
+			for (int at = 0; at < tries; at++) {
+			if (tries == 2) {
+				if (at == 0) {
+					VectorScale(lv, xy_cap / hl, lv);
+					lv[2] = vz;
+				} else {
+					lv[0] *= hl / xy_cap;
+					lv[1] *= hl / xy_cap;
+					ok = true;
+					why = NULL;
+				}
+			}
 			if (ok) {
 				vec3_t prev, pos;
 				VectorCopy(self->s.origin, prev);
@@ -1996,7 +2059,7 @@ static void op_track(edict_t *self, const op_run_t *r, int t, int k, const vec3_
 					float tt = T2 * j / 10;
 					pos[0] = self->s.origin[0] + lv[0] * tt;
 					pos[1] = self->s.origin[1] + lv[1] * tt;
-					pos[2] = self->s.origin[2] + vz * tt - 0.5f * g * tt * tt + (j == 10 ? 2 : 0);
+					pos[2] = self->s.origin[2] + (dbl && tt > t1 ? z1 + v1 * (tt - t1) - 0.5f * g * (tt - t1) * (tt - t1) : vz * tt - 0.5f * g * tt * tt) + (j == 10 ? 2 : 0);
 					trace_t tr = gi.trace(prev, self->mins, self->maxs, pos, self, MASK_PLAYERSOLID);
 					if (tr.startsolid || tr.fraction < 1) {
 						ok = false;
@@ -2012,6 +2075,9 @@ static void op_track(edict_t *self, const op_run_t *r, int t, int k, const vec3_
 						why = "nofloor";
 				}
 			}
+			if (ok)
+				break;
+			}
 			if (!ok) {
 				if (getenv("DN_OP"))    // OP temporary
 					gi.dprintf("NOLAUNCH %d c%d %s up %.0f vz %.0f dz %.0f dxy %.0f\n", (int)level.framenum, (int)(self - g_edicts), why ? why : "?", up, vz0, pl[2] - self->s.origin[2], sqrtf((pl[0] - self->s.origin[0]) * (pl[0] - self->s.origin[0]) + (pl[1] - self->s.origin[1]) * (pl[1] - self->s.origin[1])));
@@ -2020,8 +2086,10 @@ static void op_track(edict_t *self, const op_run_t *r, int t, int k, const vec3_
 			}
 			VectorCopy(lv, self->velocity);
 			self->groundentity = NULL;
+			op_bot[self - g_edicts].kick_at = dbl ? (int)level.framenum + (int)(t1 * HZ + 0.5f) : 0;
+			op_bot[self - g_edicts].kick_top = top;
 			if (getenv("DN_OP"))    // OP temporary
-				gi.dprintf("LAUNCH %d c%d T %.1f v %.0f %.0f\n", (int)level.framenum, (int)(self - g_edicts), T, hl, lv[2]);
+				gi.dprintf("LAUNCH %d c%d T %.1f v %.0f %.0f his %.0f %.0f%s\n", (int)level.framenum, (int)(self - g_edicts), T, sqrtf(lv[0] * lv[0] + lv[1] * lv[1]), lv[2], his_xy, his_vz, dbl ? " double" : "");
 			return;
 		}
 	}

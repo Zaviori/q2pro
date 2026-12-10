@@ -59,6 +59,8 @@ static struct {
 	qboolean    launched;
 	int         air;            // frames in the air before its own jump
 	vec3_t      aim;            // a launched arc's landing, steered to in the air
+	int         kick_at;        // a launched double jump: the frame of its second jump
+	float       kick_top;       // and the height it makes for
 } mv_bot[MAX_CLIENTS + 1];
 
 static unsigned mv_hash(int from, int to)
@@ -412,6 +414,7 @@ qboolean BOTLIB_MoveActive(edict_t *ent)
 	mv_bot[me].tries = 0;
 	mv_bot[me].via = false;
 	mv_bot[me].launched = false;
+	mv_bot[me].kick_at = 0;
 	mv_bot[me].air = 0;
 
 	mv_bot[me].found = false;
@@ -551,7 +554,11 @@ static qboolean mv_arc_to(edict_t *ent, const vec3_t to, float clear)
 	VectorSet(d, to[0] - from[0], to[1] - from[1], 0);
 	float dxy = VectorNormalize(d);
 	float vh = dxy / T;
-	if (vh > 600) {
+	// across no faster than a running jump ("bot_arc_xy", 400): a longer
+	// reach takes the next, higher clearance - a slower arc, as players
+	// make it - instead of a flat lunge (a third of the nav launches went
+	// over 400 u/s, players' 4%)
+	if (vh > min(600.0f, gi.cvar("bot_arc_xy", "400", 0)->value)) {
 		Q_snprintf(mv_arc_why, sizeof(mv_arc_why), "fast%.0f", vh);
 		return false;
 	}
@@ -559,14 +566,32 @@ static qboolean mv_arc_to(edict_t *ent, const vec3_t to, float clear)
 	// way up is slid up (the game clips the velocity into it; the steering
 	// puts it back), anything else stops it. A straight-line check refused
 	// every launch of a bot stood against the box face (10 Dec 2026)
+	// higher than a player's jump ("bot_jump_vz", 300 up): a double jump,
+	// as players make them - off the ground at 270, and a second jump a
+	// frame on adding up to its 270 again (the movement adds a jump to the
+	// speed up it has). Launched whole, the bots leapt 90 units up off flat
+	// ground at 400-480 u/s (95 of 102 nav launches over 300)
+	float jcap = gi.cvar("bot_jump_vz", "280", 0)->value;
+	qboolean dbl = jcap > 0 && vz0 > jcap;
+	int kick_frames = max(1, (int)(0.1f * HZ + 0.5f));
+	float kick_t = (float)kick_frames / HZ;
 	vec3_t pos, nx;
 	VectorCopy(from, pos);
-	float vz = vz0, dt = 0.025f;
-	qboolean down = false;
+	float vz = dbl ? 270 : vz0, dt = 0.025f;
+	qboolean down = false, kicked = !dbl;
 	for (int k = 0; k < 160 && !down; k++) {
+		if (!kicked && k * dt >= kick_t - 0.001f) {
+			vz = min(sqrtf(2 * g * max(top - pos[2], 0.0f)), vz + 270);
+			kicked = true;
+		}
 		float v[2];
 		mv_steer(pos, vz, to, g, v);
-		if (!v[0] && !v[1] && mv_fall_time(pos[2], vz, to[2] + 2, g) < 0) {
+		if (!kicked) {
+			// before its second jump: the launch's own velocity (the steering
+			// finds no landing yet from 270 up, and leaves it so in the air)
+			v[0] = d[0] * vh;
+			v[1] = d[1] * vh;
+		} else if (!v[0] && !v[1] && mv_fall_time(pos[2], vz, to[2] + 2, g) < 0) {
 			Q_snprintf(mv_arc_why, sizeof(mv_arc_why), "low%d", k);
 			return false;
 		}
@@ -610,15 +635,18 @@ static qboolean mv_arc_to(edict_t *ent, const vec3_t to, float clear)
 		return false;
 	}
 	VectorScale(d, vh, ent->velocity);
-	ent->velocity[2] = vz0;
+	ent->velocity[2] = dbl ? 270 : vz0;
 	ent->groundentity = NULL;
 	{
 		int me = ent - g_edicts;
-		if (me >= 1 && me <= MAX_CLIENTS)
+		if (me >= 1 && me <= MAX_CLIENTS) {
 			VectorCopy(to, mv_bot[me].aim);
+			mv_bot[me].kick_at = dbl ? (int)level.framenum + kick_frames : 0;
+			mv_bot[me].kick_top = top;
+		}
 	}
 	if (getenv("DN_POS"))   // ARC temporary
-		gi.dprintf("ARC %d c%d from %.0f %.0f %.0f to %.0f %.0f %.0f clear %.0f T %.2f vh %.0f vz %.0f\n", (int)level.framenum, (int)(ent - g_edicts), from[0], from[1], from[2], to[0], to[1], to[2], clear, T, vh, vz0);
+		gi.dprintf("ARC %d c%d from %.0f %.0f %.0f to %.0f %.0f %.0f clear %.0f T %.2f vh %.0f vz %.0f%s\n", (int)level.framenum, (int)(ent - g_edicts), from[0], from[1], from[2], to[0], to[1], to[2], clear, T, vh, vz0, dbl ? " double" : "");
 	return true;
 }
 
@@ -733,6 +761,14 @@ static qboolean mv_jump(edict_t *ent, int me, const bot_move_t *m, bot_input_t *
 			}
 			ucmd->forwardmove = ucmd->sidemove = 0;
 			return true;
+		}
+		if (mv_bot[me].launched && mv_bot[me].kick_at && level.framenum >= mv_bot[me].kick_at) {
+			// a double jump's second jump, as its check flew it
+			float g = sv_gravity ? sv_gravity->value : 800;
+			float vz = min(sqrtf(2 * g * max(mv_bot[me].kick_top - ent->s.origin[2], 0.0f)), ent->velocity[2] + 270);
+			if (vz > ent->velocity[2])
+				ent->velocity[2] = vz;
+			mv_bot[me].kick_at = 0;
 		}
 		if (mv_bot[me].launched) {
 			// a launched arc lands where it was aimed: no strafing on it
