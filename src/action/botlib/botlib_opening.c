@@ -413,6 +413,17 @@ static int fg_choose(edict_t *self, float yaw, float *side)
 	int w = fg_weapon(self);
 	float d = self->enemy ? Distance(self->s.origin, self->enemy->s.origin) : 500;
 	int range = d < 300 ? 0 : d < 800 ? 1 : 2;
+	// a gun that does not reach him from here (the bot library holds the
+	// hand cannon's fire past 264, the shotgun's past 500): only a piece
+	// that closes on him - a player with one walks in, and the bots stood
+	// off for minutes at 300-400 units, ending rounds on the clock
+	float need = 0;
+	if (self->client->weapon && self->enemy) {
+		int tn = self->client->weapon->typeNum;
+		float reach = tn == HC_NUM ? 240 : tn == M3_NUM ? 500 : tn == KNIFE_NUM ? 300 : 1e9f;
+		if (d > reach)
+			need = min(d - reach + 50, 250);
+	}
 	// his weapon at his range, then his weapon at any, then any weapon at
 	// the range; the last pass whether he was on the ground or not
 	for (int pass = 0; pass < 4; pass++) {
@@ -443,6 +454,13 @@ static int fg_choose(edict_t *self, float yaw, float *side)
 			// starting as the bot is: on the ground or not
 			if (pass < 3 && !(fg.p[pick].flags[0] & OPF_GROUND) != !self->groundentity)
 				continue;
+			if (need > 0 && pass < 3) {
+				float adv = 0;
+				for (int k = 0; k < FG_FRAMES; k++)
+					adv += fg.p[pick].v[k][0] * 0.1f;
+				if (adv < need)
+					continue;
+			}
 			// as he moved, or mirrored
 			float s0 = (rand() & 1) ? 1 : -1;
 			if (fg_room(self, &fg.p[pick], 0, yaw, s0)) {
