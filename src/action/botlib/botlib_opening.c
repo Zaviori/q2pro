@@ -405,6 +405,12 @@ static qboolean fg_room(edict_t *self, const fg_piece_t *pc, int t, float yaw, f
 
 static int fg_weapon(edict_t *self)
 {
+	// the weapon in hand, as the demos' view weapon numbers it (its type
+	// number): the entity's own vwep is often blank on a bot - 14452 of
+	// 19,500 fight piece choices read weapon 0, which no piece has, and fell
+	// back to the bot library's feet
+	if (self->client && self->client->weapon)
+		return self->client->weapon->typeNum & 255;
 	return self->s.modelindex2 == 255 ? (self->s.skinnum >> 8) & 255 : 0;
 }
 
@@ -484,8 +490,9 @@ qboolean BOTLIB_FightRun(edict_t *self, bot_input_t *bi, usercmd_t *ucmd)
 	int me = self - g_edicts;
 	if (!bot_fightmoves)
 		bot_fightmoves = gi.cvar("bot_fightmoves", "1", 0);
-	if (me < 1 || me > MAX_CLIENTS || bot_fightmoves->value <= 0 || !fg.n || self->waterlevel > 1 || self->client->leg_damage)
-		return false;
+	if (me < 1 || me > MAX_CLIENTS || bot_fightmoves->value <= 0 || !fg.n || self->waterlevel > 1 || self->client->leg_damage ||
+		self->solid == SOLID_NOT || !self->client->weapon)
+		return false;       // (a spectating bot "sees" too)
 	float yaw = bi->viewangles[YAW];
 	int t = fg_bot[me].piece >= 0 ? op_time(fg_bot[me].t0) : 0;
 	if (fg_bot[me].piece >= 0 && (t + 1 >= FG_FRAMES ||
@@ -494,7 +501,8 @@ qboolean BOTLIB_FightRun(edict_t *self, bot_input_t *bi, usercmd_t *ucmd)
 	if (fg_bot[me].piece < 0) {
 		fg_bot[me].piece = fg_choose(self, yaw, &fg_bot[me].side);
 		if (getenv("DN_SEE"))   // SEE temporary
-			gi.dprintf("FIGHTP %d c%d w%d %s %d\n", (int)level.framenum, me, fg_weapon(self), fg_bot[me].piece >= 0 ? "piece" : "none", fg_bot[me].piece);
+			gi.dprintf("FIGHTP %d c%d w%d %s %d %s %d %d\n", (int)level.framenum, me, fg_weapon(self), fg_bot[me].piece >= 0 ? "piece" : "none", fg_bot[me].piece,
+				self->client->weapon ? self->client->weapon->classname : "null", self->health, self->solid);
 		if (fg_bot[me].piece < 0)
 			return false;
 		fg_bot[me].t0 = level.framenum;
