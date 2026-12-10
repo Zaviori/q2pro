@@ -448,6 +448,7 @@ qboolean BOTLIB_FightActive(edict_t *self);
 qboolean BOTLIB_MoveJumpHold(edict_t *ent);
 qboolean BOTLIB_MoveTooHard(edict_t *ent, int from, int to);
 float BOTLIB_PathSkillCap(edict_t *self);
+float BOTLIB_SkillLevel(edict_t *self);
 void BOTLIB_PlaceTick(edict_t *self);
 qboolean BOTLIB_MoveIsJump(edict_t *ent);
 void BOTLIB_LookField(edict_t *self, bot_input_t *bi, usercmd_t *ucmd);

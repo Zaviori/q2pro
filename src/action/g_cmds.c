@@ -1293,8 +1293,13 @@ static void Cmd_BotSkillChat(edict_t *ent, const char *arg)
 	gi.cvar_forceset("bot_skill", va("%g", v));
 	for (int i = 1; i <= game.maxclients; i++) {
 		edict_t *e = g_edicts + i;
-		if (e->inuse && e->is_bot)
+		if (e->inuse && e->is_bot) {
 			e->bot.skill.overall = v;
+			// the bot library's own aim speed and reaction (random -1..1 a
+			// bot when it joins) with it
+			e->bot.skill.aim = e->bot.skill.reaction = (v - 5) / 5;
+			e->yaw_speed = 1000 * BOTLIB_SkillMultiplier(e->bot.skill.aim, true);
+		}
 	}
 	gi.bprintf(PRINT_HIGH, "%s set the bot skill to %g\n", ent->client->pers.netname, v);
 }

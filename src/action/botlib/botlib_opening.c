@@ -509,6 +509,36 @@ qboolean BOTLIB_FightRun(edict_t *self, bot_input_t *bi, usercmd_t *ucmd)
 		self->solid == SOLID_NOT || !self->client->weapon)
 		return false;       // (a spectating bot "sees" too)
 	float yaw = bi->viewangles[YAW];
+	int tn = self->client->weapon->typeNum;
+	qboolean close_gun = tn == HC_NUM || tn == M3_NUM || tn == KNIFE_NUM;
+	if (close_gun && self->enemy && gi.cvar("bot_closerush", "1", 0)->value > 0) {
+		// a gun that does not reach him from here: a player with one runs
+		// at him, weaving, upright - the bots crouched and sat at range not
+		// firing (botlib holds the hand cannon past 264), fight pieces of
+		// it too few to walk them in (2 for the hand cannon on gangsta)
+		float reach = tn == HC_NUM ? 220 : tn == M3_NUM ? 420 : 260;
+		vec3_t to = { self->enemy->s.origin[0] - self->s.origin[0], self->enemy->s.origin[1] - self->s.origin[1], 0 };
+		float d = VectorNormalize(to);
+		if (d > reach) {
+			fg_bot[me].piece = -1;
+			fg_bot[me].crouched = false;
+			fg_bot[me].fight_at = level.framenum;
+			vec3_t side = { -to[1], to[0], 0 }, vd, v = { self->velocity[0], self->velocity[1], 0 }, wish;
+			float weave = sinf((level.framenum + me * 7) * 0.45f) * 0.45f;     // ~1.4 s a side to side
+			for (int i = 0; i < 2; i++)
+				vd[i] = (to[i] + side[i] * weave) * 400;
+			vd[2] = 0;
+			float keys = BOTLIB_BestPush(v, vd, self->groundentity != NULL, wish);
+			vec3_t angles = { 0, yaw, 0 }, forward, right;
+			AngleVectors(angles, forward, right, NULL);
+			ucmd->upmove = 0;
+			ucmd->forwardmove = keys * DotProduct(wish, forward);
+			ucmd->sidemove = keys * DotProduct(wish, right);
+			if (getenv("DN_SEE"))   // SEE temporary
+				gi.dprintf("RUSH %d c%d w%d d %.0f\n", (int)level.framenum, me, tn, d);
+			return true;
+		}
+	}
 	int t = fg_bot[me].piece >= 0 ? op_time(fg_bot[me].t0) : 0;
 	if (fg_bot[me].piece >= 0 && (t + 1 >= FG_FRAMES ||
 		(level.framenum >= fg_bot[me].check_at && !fg_room(self, &fg.p[fg_bot[me].piece], t, yaw, fg_bot[me].side))))
@@ -535,7 +565,7 @@ qboolean BOTLIB_FightRun(edict_t *self, bot_input_t *bi, usercmd_t *ucmd)
 	// for a duel, or not ("bot_fightcrouch": the chance; players are
 	// crouched a quarter of the time round their shots)
 	if (level.framenum - fg_bot[me].fight_at > 2 * HZ)
-		fg_bot[me].crouched = random() < gi.cvar("bot_fightcrouch", "0.4", 0)->value;
+		fg_bot[me].crouched = !close_gun && random() < gi.cvar("bot_fightcrouch", "0.4", 0)->value;
 	fg_bot[me].fight_at = level.framenum;
 	ucmd->upmove = 0;
 	if (self->groundentity && (pc->flags[t] & OPF_GROUND) && !(pc->flags[k] & OPF_GROUND) && pc->v[t][2] > 50 && !fg_bot[me].crouched)
@@ -843,6 +873,18 @@ static void op_rate_all(void)
 	free(sorted);
 }
 
+// the bot's skill, 0-10: its own (set by !botskill or the dynamic
+// adjustment), bot_skill until it has one
+float BOTLIB_SkillLevel(edict_t *self)
+{
+	float skill = self->bot.skill.overall > 0 ? self->bot.skill.overall : bot_skill ? bot_skill->value : MAX_BOTSKILL;
+	if (getenv("DN_SKILL1") && self->client && self->client->resp.team == TEAM1)    // SKILLTEST temporary
+		skill = atof(getenv("DN_SKILL1"));
+	if (getenv("DN_SKILL2") && self->client && self->client->resp.team == TEAM2)    // SKILLTEST temporary
+		skill = atof(getenv("DN_SKILL2"));
+	return Q_clipf(skill, 0, MAX_BOTSKILL);
+}
+
 // the hardest rating a bot of its skill takes up (2: any)
 float BOTLIB_PathSkillCap(edict_t *self)
 {
@@ -854,8 +896,7 @@ float BOTLIB_PathSkillCap(edict_t *self)
 	}
 	if (on->value <= 0)
 		return 2;
-	float skill = self->bot.skill.overall > 0 ? self->bot.skill.overall : bot_skill ? bot_skill->value : MAX_BOTSKILL;
-	return base->value + skill * step->value;
+	return base->value + BOTLIB_SkillLevel(self) * step->value;
 }
 
 // may this bot take up the piece, at its skill

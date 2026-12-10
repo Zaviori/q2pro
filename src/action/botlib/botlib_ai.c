@@ -480,7 +480,8 @@ static void BOTLIB_Hop(edict_t *ent, bot_input_t *bi, usercmd_t *ucmd, qboolean 
 			// a new engagement: crouch for it, if the shot is there from down low
 			hop_state[self].fight_start = level.framenum;
 			hop_state[self].crouch = false;
-			if (ent->enemy && random() < bot_crouchshoot->value) {
+			int tn = ent->client->weapon ? ent->client->weapon->typeNum : 0;
+			if (ent->enemy && tn != HC_NUM && tn != M3_NUM && tn != KNIFE_NUM && random() < bot_crouchshoot->value) {
 				ent->s.origin[2] -= 14;
 				hop_state[self].crouch = ACEAI_CheckShot(ent);
 				ent->s.origin[2] += 14;
@@ -584,6 +585,31 @@ void BOTLIB_BotInputToUserCommand(edict_t* ent, bot_input_t* bi, usercmd_t* ucmd
 
 	//set the buttons
 	if (bi->actionflags & ACTION_RESPAWN) ucmd->buttons = BUTTON_ATTACK;
+	// the reaction, by skill: no shot for a moment after an enemy comes into
+	// view ("bot_react": 550 ms less 40 a skill point - 270 at the default
+	// 7, 150 at 10; a player's is ~200-250). Seen again within a second, it
+	// is the same sighting
+	// - the view held where it was too (bot_react_reacting): holding the
+	// fire alone while the aim turned on was a steadier first shot, and won
+	// the slow bots more rounds
+	qboolean reacting = false;
+	{
+		static int sighted_at[MAX_CLIENTS + 1], seen_at[MAX_CLIENTS + 1];
+		int me = ent - g_edicts;
+		float react = gi.cvar("bot_react", "1", 0)->value;
+		if (me >= 1 && me <= MAX_CLIENTS && react > 0) {
+			if (ent->bot.see_enemies) {
+				if (level.framenum - seen_at[me] > HZ)
+					sighted_at[me] = level.framenum;
+				seen_at[me] = level.framenum;
+				float ms = react * (550 - 40 * BOTLIB_SkillLevel(ent));
+				if ((level.framenum - sighted_at[me]) * 1000.0f / HZ < ms) {
+					bi->actionflags &= ~ACTION_ATTACK;
+					reacting = true;
+				}
+			}
+		}
+	}
 	qboolean fired = (bi->actionflags & ACTION_ATTACK) != 0;
 	if (bi->actionflags & ACTION_ATTACK) ucmd->buttons |= BUTTON_ATTACK;
 	bi->actionflags &= ~ACTION_ATTACK;
@@ -925,6 +951,8 @@ void BOTLIB_BotInputToUserCommand(edict_t* ent, bot_input_t* bi, usercmd_t* ucmd
 	// spread of a frame's kick; the bot library's aim pulls it back). Bots
 	// held 85-96% of their fight frames under 3 degrees, players 61%
 	if (ent->bot.see_enemies) {
+		// (not by skill: a wider drift won the low skill bots more rounds,
+		// 36-18 - it swept the aim over him)
 		float sd = gi.cvar("bot_aimjitter", "1", 0)->value;
 		if (sd > 0) {
 			// a slow drift, not new noise each frame: the aim pulled each
@@ -985,15 +1013,18 @@ void BOTLIB_BotInputToUserCommand(edict_t* ent, bot_input_t* bi, usercmd_t* ucmd
 			if (sent_at[me] == level.framenum) {      // turned last frame: from there
 				float want = bi->viewangles[YAW];
 				float d = anglemod(want - sent_yaw[me] + 180) - 180, ad = fabsf(d);
+				float asked = d;
+				if (reacting)
+					d = ad = 0;     // not yet turned to him: the reaction
 				float turn = d;
 				if (ad > 25) {
 					// eased: what is asked beyond 25 degrees 0.3 taken,
 					// 50 at the most - the bots snapped round 4-20 times as
 					// often as players (45+ degrees in 5-10% of frames, players
 					// 1.4%), which read as jerky
-					float lim = 25 + (ad - 25) * 0.3f;
-					if (lim > 50)
-						lim = 50;
+					float lim = 25 + (ad - 25) * 0.3f, cap = 30 + 3 * BOTLIB_SkillLevel(ent);   // by skill: 30 at 0, 51 at 7, 60 at 10
+					if (lim > cap)
+						lim = cap;
 					turn = d > 0 ? lim : -lim;
 				}
 				// and a turn gets going (and stops) over a few frames, as a
@@ -1001,7 +1032,7 @@ void BOTLIB_BotInputToUserCommand(edict_t* ent, bot_input_t* bi, usercmd_t* ucmd
 				// at most. The bot library's aim went from still to its full
 				// speed at once - fights jerked (the turn rate changing 20+
 				// degrees a frame in 12% of fight frames, players 7.5%)
-				float acc = gi.cvar("bot_turnaccel", "18", 0)->value;
+				float acc = gi.cvar("bot_turnaccel", "18", 0)->value * (0.5f + 0.07f * BOTLIB_SkillLevel(ent));     // by skill: x0.5 at 0, about x1 at 7, x1.2 at 10
 				if (acc > 0) {
 					float lo = last_turn[me] - acc, hi = last_turn[me] + acc;
 					turn = turn < lo ? lo : turn > hi ? hi : turn;
@@ -1009,7 +1040,7 @@ void BOTLIB_BotInputToUserCommand(edict_t* ent, bot_input_t* bi, usercmd_t* ucmd
 					if ((d >= 0 && turn > d) || (d < 0 && turn < d) || turn * d < 0)
 						turn = d;
 				}
-				if (turn != d) {
+				if (turn != asked) {
 					float yaw = anglemod(sent_yaw[me] + turn);
 					// the keys turned back by as much: the same push in the world
 					vec3_t a0 = { 0, want, 0 }, a1 = { 0, yaw, 0 }, f0, r0, f1, r1, wish;
@@ -1506,7 +1537,10 @@ void BOTLIB_Think(edict_t* self)
 	// ("bot_spray", degrees off the aim; they fire in 14% of frames, the
 	// bot library's bots in 5%)
 	if (self->bot.see_enemies && !self->bot.enemy_in_xhair && self->enemy) {
-		float spray = gi.cvar("bot_spray", "10", 0)->value;
+		// by skill: 14 degrees at 0, 5.6 at the default 7, 2 at 10 - a shot
+		// 10 degrees off at 500 units misses by 88, and loose fire lost
+		// the bots their rounds
+		float spray = gi.cvar("bot_spray", "10", 0)->value * (1.4f - 0.12f * BOTLIB_SkillLevel(self));
 		if (spray > 0) {
 			vec3_t fwd, to, ang = { self->bot.bi.viewangles[PITCH], self->bot.bi.viewangles[YAW], 0 };
 			AngleVectors(ang, fwd, NULL, NULL);
