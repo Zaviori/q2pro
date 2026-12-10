@@ -257,6 +257,11 @@ static void mv_end(int me)
 		edict_t *e = g_edicts + me;
 		if (e->health > 0) {
 			qboolean made = Distance(e->s.origin, nodes[m->to].origin) < 96 && fabsf(e->s.origin[2] - nodes[m->to].origin[2]) < 40;
+			if (getenv("DN_POS"))    // MVEND temporary
+				gi.dprintf("MVEND %d c%d move %d kind %d z2 %.0f made %d dz %.0f phase %d tries %d at %.0f %.0f %.0f to %.0f %.0f %.0f b %.0f %.0f %.0f a %.0f %.0f %.0f age %d\n", (int)level.framenum, me, i, m->kind, m->z2, made,
+					nodes[m->to].origin[2] - nodes[m->from].origin[2], mv_bot[me].phase, mv_bot[me].tries,
+					e->s.origin[0], e->s.origin[1], e->s.origin[2], nodes[m->to].origin[0], nodes[m->to].origin[1], nodes[m->to].origin[2],
+					m->b[0], m->b[1], m->b[2], m->a[0], m->a[1], m->a[2], (int)level.framenum - mv_bot[me].started);
 			if (made)
 				mv.made[i]++;
 			else {
@@ -309,6 +314,7 @@ qboolean BOTLIB_MoveActive(edict_t *ent)
 	mv_bot[me].phase = m->kind == BOT_MOVE_JUMP ? MV_APPROACH : m->kind == BOT_MOVE_LADDER_UP ? MV_CLIMB : MV_DESCEND;
 	mv_bot[me].started = level.framenum;
 	mv_bot[me].tries = 0;
+
 	mv_bot[me].found = false;
 	return true;
 }
@@ -376,6 +382,48 @@ static void mv_flight(edict_t *ent, const vec3_t landing, vec3_t wish)
 	wish[2] = 0;
 }
 
+// A double jump of the players': the second jump comes off a ledge met
+// while still rising, a timing the bots' steering seldom hits (4-29% made
+// whatever was tried, 10 Dec 2026). Given bot_dj_launch, the takeoff is
+// given the arc instead - over the higher end by DJ_CLEAR, down on the
+// landing - when a trace along it finds nothing in the way.
+#define DJ_CLEAR    48
+static qboolean mv_dj_launch(edict_t *ent, const bot_move_t *m)
+{
+	if (gi.cvar("bot_dj_launch", "1", 0)->value <= 0 || !ent->groundentity)
+		return false;
+	float g = sv_gravity ? sv_gravity->value : 800;
+	vec3_t from, d;
+	VectorCopy(ent->s.origin, from);
+	float top = max(from[2], m->b[2]) + DJ_CLEAR;
+	float vz0 = sqrtf(2 * g * (top - from[2]));
+	float T = vz0 / g + sqrtf(2 * (top - m->b[2]) / g);
+	VectorSet(d, m->b[0] - from[0], m->b[1] - from[1], 0);
+	float dxy = VectorNormalize(d);
+	float vh = dxy / T;
+	if (vh > 600)
+		return false;
+	vec3_t prev, pos;
+	VectorCopy(from, prev);
+	for (int k = 1; k <= 12; k++) {
+		float t = T * k / 12;
+		VectorMA(from, vh * t, d, pos);
+		pos[2] = from[2] + vz0 * t - 0.5f * g * t * t;
+		if (k == 12)
+			pos[2] += 2;        // onto the ledge, not into it
+		trace_t tr = gi.trace(prev, ent->mins, ent->maxs, pos, ent, MASK_PLAYERSOLID);
+		if (tr.startsolid || tr.fraction < 1)
+			return false;       // in the way: the players' way, then
+		VectorCopy(pos, prev);
+	}
+	VectorScale(d, vh, ent->velocity);
+	ent->velocity[2] = vz0;
+	ent->groundentity = NULL;
+	if (getenv("DN_POS"))    // MVEND temporary
+		gi.dprintf("DJLAUNCH %d c%d move %d vh %.0f vz %.0f\n", (int)level.framenum, (int)(ent - g_edicts), (int)(m - mv.moves), vh, vz0);
+	return true;
+}
+
 static qboolean mv_jump(edict_t *ent, int me, const bot_move_t *m, bot_input_t *bi, usercmd_t *ucmd)
 {
 	vec3_t d = { m->b[0] - m->a[0], m->b[1] - m->a[1], 0 }, rel, wish;
@@ -421,9 +469,11 @@ static qboolean mv_jump(edict_t *ent, int me, const bot_move_t *m, bot_input_t *
 			VectorCopy(m->a, target);
 		}
 	} else if (along > -24) {
-		if (lat < MV_TAKEOFF_LAT && v_along >= m->speed * 0.92f) {
-			// on the line and fast enough: jump
-			ucmd->upmove = SPEED_RUN;
+		qboolean launched = lat < MV_TAKEOFF_LAT && m->z2 > 0 && mv_dj_launch(ent, m);
+		if (launched || (lat < MV_TAKEOFF_LAT && v_along >= m->speed * 0.92f)) {
+			// on the line and fast enough: jump (a launched one is off already:
+			// a jump pressed on top would add the game's 270 to the arc)
+			ucmd->upmove = launched ? 0 : SPEED_RUN;
 			mv_bot[me].phase = MV_FLIGHT;
 			mv_view(bi, ucmd, mv_yaw_to(m->a, m->b), 0);
 			mv_keys(bi->viewangles[YAW], d, ucmd);

@@ -979,7 +979,9 @@ void BOTLIB_BotInputToUserCommand(edict_t* ent, bot_input_t* bi, usercmd_t* ucmd
 			sent_yaw[me] = bi->viewangles[YAW];
 			sent_at[me] = level.framenum + 1;
 		}
-		if (me >= 1 && me <= MAX_CLIENTS && gi.cvar("bot_turnlimit", "1", 0)->value > 0) {
+		if (me >= 1 && me <= MAX_CLIENTS && gi.cvar("bot_turnlimit", "1", 0)->value > 0 && !special_move) {
+			// (a jump or ladder of the players' turns its own view, rate-limited: eased
+			// again it missed its run-up - single jumps made 36%, not 56%)
 			if (sent_at[me] == level.framenum) {      // turned last frame: from there
 				float want = bi->viewangles[YAW];
 				float d = anglemod(want - sent_yaw[me] + 180) - 180, ad = fabsf(d);
