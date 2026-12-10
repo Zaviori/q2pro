@@ -1337,6 +1337,8 @@ void BOTLIB_Think(edict_t* self)
 	VectorCopy(self->client->ps.viewangles, self->s.angles);
 	VectorSet(self->client->ps.pmove.delta_angles, 0, 0, 0);
 	memset(&ucmd, 0, sizeof(ucmd));
+	vec3_t velw_before;     // VELW temporary
+	VectorCopy(self->velocity, velw_before);
 
 	// Make bots end intermission and enter the next map (especially useful to change maps when no 'human' players are around)
 	if (level.intermission_framenum)
@@ -1570,6 +1572,12 @@ end_think:
 				sqrtf(self->velocity[0] * self->velocity[0] + self->velocity[1] * self->velocity[1]), BOTLIB_OpeningActive(self), self->bot.see_enemies, BOTLIB_FightActive(self),
 				(ucmd.buttons & BUTTON_ATTACK) != 0, self->bot.enemy_in_xhair, self->client->weaponstate, self->bot.enemy_dist,
 				SHORT2ANGLE(ucmd.angles[YAW]), SHORT2ANGLE(ucmd.angles[PITCH]), self->enemy ? (int)(self->enemy - g_edicts) : 0, BOTLIB_MoveActive(self));
+	if (getenv("DN_POS") && self->health > 0 && self->solid != SOLID_NOT && team_round_going) {    // VELW temporary
+		float dv = Distance(velw_before, self->velocity);
+		if (dv > 60)
+			gi.dprintf("VELW %d c%d dv %.0f open %d move %d see %d fp %d gnd %d\n", (int)level.framenum, (int)(self - g_edicts), dv,
+				BOTLIB_OpeningActive(self), BOTLIB_MoveActive(self), self->bot.see_enemies, BOTLIB_FightActive(self), self->groundentity != NULL);
+	}
 		for (int st = 0; st < steps; st++) {
 			ucmd.msec = msec / steps + (st < msec % steps ? 1 : 0);
 			// jump as a player does through a hop: let go for a step after

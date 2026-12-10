@@ -70,6 +70,8 @@ static struct {
 	qboolean approach;      // on its way to the start of a piece a little off
 	int     approach_until;
 	int     view_run, view_t0;  // the piece the view offset was taken for
+	int     shift_run, shift_t0;  // the piece its start offset was taken for
+	vec3_t  shift;          // where the bot was against his start (xy)
 	float   view_dyaw, view_dpitch; // the bot's view less his at the piece's start, fading
 	int     plan[8];        // a chain of pieces to play (a flank), and where in it
 	int     plan_n, plan_i;
@@ -77,6 +79,8 @@ static struct {
 	vec3_t  plan_look;      // his place when the plan was made: the last piece looks there
 	int     plan_until;
 } op_bot[MAX_CLIENTS + 1];
+static void op_shift(edict_t *self, int me, int t, vec3_t out);
+
 
 static int op_taken_at[OP_MAX_RUNS];
 static int op_pulse_at[MAX_CLIENTS + 1];
@@ -1412,6 +1416,11 @@ static qboolean op_active(edict_t *self, int me)
 	}
 	vec3_t at;
 	op_origin(&r->f[t], at);
+	{
+		vec3_t sh;
+		op_shift(self, me, t, sh);
+		VectorAdd(at, sh, at);
+	}
 	float off = Distance(at, self->s.origin);
 	if (getenv("DN_OP"))    // OP temporary
 		gi.dprintf("OPF %d c%d run %d t %d off %.0f gnd %d rgnd %d speed %.0f\n", (int)level.framenum, me, op_bot[me].run, t, off, self->groundentity != NULL, r->f[t].flags & 1, VectorLength(tv(self->velocity[0], self->velocity[1], 0)));
@@ -1496,6 +1505,35 @@ float BOTLIB_BestPush(const vec3_t v, const vec3_t vd, qboolean ground, vec3_t w
 #define TRACK_OFF_XY    24      // this far beside him: back on
 #define TRACK_OFF_Z     6       // in his jump, this far above or below
 
+// A piece is played from where the bot took it up: his track shifted by
+// how far off his start the bot was, the shift fading out over a second
+// and a half ("bot_trackshift"). Pulled onto his exact line at once, the
+// bots lurched sideways at every piece's start - toward a recorded point
+#define SHIFT_FADE      15.0f   // frames
+
+static void op_shift(edict_t *self, int me, int t, vec3_t out)
+{
+	VectorClear(out);
+	if (gi.cvar("bot_trackshift", "1", 0)->value <= 0 || op_bot[me].run < 0)
+		return;
+	const op_run_t *r = &op.runs[op_bot[me].run];
+	if (op_bot[me].shift_run != op_bot[me].run || op_bot[me].shift_t0 != op_bot[me].t0) {
+		vec3_t a;
+		int t0 = t < 0 ? 0 : t >= r->n ? r->n - 1 : t;
+		op_origin(&r->f[t0], a);
+		op_bot[me].shift_run = op_bot[me].run;
+		op_bot[me].shift_t0 = op_bot[me].t0;
+		VectorSet(op_bot[me].shift, self->s.origin[0] - a[0], self->s.origin[1] - a[1], 0);
+		op_bot[me].shift[2] = (float)t0;      // the frame it was taken at
+	}
+	float age = t - op_bot[me].shift[2];
+	if (age < 0)
+		age = 0;
+	float k = expf(-age / SHIFT_FADE);
+	out[0] = op_bot[me].shift[0] * k;
+	out[1] = op_bot[me].shift[1] * k;
+}
+
 #define TRACK_CORR_MAX  150     // u/s at most of pull back onto his track
 
 static void op_track(edict_t *self, const op_run_t *r, int t, int k, const vec3_t pt, const vec3_t pk)
@@ -1559,8 +1597,24 @@ static void op_track(edict_t *self, const op_run_t *r, int t, int k, const vec3_
 		if (r->f[L].flags & OPF_GROUND && L > t && L - t <= 12 && pk[2] > pt[2] + 4) {
 			vec3_t pl;
 			op_origin(&r->f[L], pl);
-			float T = (L - t) * 0.1f;
-			vec3_t lv = { (pl[0] - self->s.origin[0]) / T, (pl[1] - self->s.origin[1]) / T, (pl[2] - self->s.origin[2] + 0.5f * g * T * T) / T };
+			{
+				vec3_t sh;
+				op_shift(self, (int)(self - g_edicts), L, sh);
+				VectorAdd(pl, sh, pl);
+			}
+			// up to his apex - as high as he went, no higher - then down to
+			// where he landed: the flight time follows. Timed from his frames
+			// (a tenth late on the landing, often) the bots went 60-110 up
+			float apex = pt[2];
+			for (int j = t; j <= L; j++)
+				apex = max(apex, (float)r->f[j].o[2]);
+			float up = max(apex - self->s.origin[2], 8.0f);
+			float vz0 = sqrtf(2 * g * up);
+			float down = max(apex - pl[2], 0.0f) + (self->s.origin[2] + up - apex);
+			float T = vz0 / g + sqrtf(2 * max(down, 0.0f) / g);
+			if (T < 0.1f)
+				T = 0.1f;
+			vec3_t lv = { (pl[0] - self->s.origin[0]) / T, (pl[1] - self->s.origin[1]) / T, vz0 };
 			float hl = sqrtf(lv[0] * lv[0] + lv[1] * lv[1]);
 			if (hl > 1000) {
 				lv[0] *= 1000 / hl;
@@ -1574,6 +1628,12 @@ static void op_track(edict_t *self, const op_run_t *r, int t, int k, const vec3_
 			return;
 		}
 	}
+	// "bot_groundphysics": on the ground nothing is set either - the keys
+	// drive it as a player's do (BOTLIB_OpeningRun pushes toward his
+	// velocity and back onto his track). Set each frame, the velocity
+	// jolted 150-300 u/s every few frames toward his recorded spot
+	if (self->groundentity && gi.cvar("bot_groundphysics", "1", 0)->value > 0)
+		return;
 	if (!fix_xy && !fix_z && !land)
 		return;
 	// "bot_track_smooth": the velocity changes a frame at most as much as
@@ -1665,6 +1725,13 @@ void BOTLIB_OpeningRun(edict_t *self, bot_input_t *bi, usercmd_t *ucmd)
 
 	op_origin(ft, pt);
 	op_origin(fk, pk);
+	if (!op_bot[me].approach) {
+		vec3_t st, sk;
+		op_shift(self, me, t, st);
+		op_shift(self, me, k, sk);
+		VectorAdd(pt, st, pt);
+		VectorAdd(pk, sk, pk);
+	}
 
 	if (op_bot[me].approach) {
 		// on the way to where the piece starts: run at it, looking the way
@@ -1725,7 +1792,8 @@ void BOTLIB_OpeningRun(edict_t *self, bot_input_t *bi, usercmd_t *ucmd)
 	// with the tracking on, it puts the bot back on his track already: the
 	// keys pulling back as well overshot, and the bot shook (acceleration
 	// turning about in 46% of frames in a piece, players' 25%)
-	if (gi.cvar("bot_track", "2", 0)->value >= 2 && gi.cvar("bot_track_smooth", "1", 0)->value > 0)
+	if (gi.cvar("bot_track", "2", 0)->value >= 2 && gi.cvar("bot_track_smooth", "1", 0)->value > 0 &&
+		!(self->groundentity && gi.cvar("bot_groundphysics", "1", 0)->value > 0))
 		VectorClear(back);
 	float bl = VectorLength(back);
 	if (bl > OP_CATCH_MAX)
