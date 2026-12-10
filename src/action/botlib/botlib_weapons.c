@@ -165,9 +165,13 @@ qboolean BOTLIB_ChooseWeapon(edict_t* self)
 			return true;
 		}
 
-		// Random chance to just use knives
-		//if ((rand() % 20) == 0 && (INV_AMMO(self, KNIFE_NUM) >= 2) && self->client->weapon != FindItemByNum(KNIFE_NUM) && BOTLIB_ChangeSpecialWeapon(self, KNIFE_NUM))
-		if (self->enemy && self->bot.enemy_dist <= 512) // More included to use knives when enemy is closer
+		// Random chance to just use knives - not the skilled: over
+		// "bot_knifeskill" (7) the gun stays out (the bots held the knife
+		// 10-21% of their time, players 5%, and it fired in 0-11% of their
+		// frames with a man in sight)
+		if (BOTLIB_SkillLevel(self) > gi.cvar("bot_knifeskill", "7", 0)->value)
+			;
+		else if (self->enemy && self->bot.enemy_dist <= 512) // More included to use knives when enemy is closer
 		{
 			if ((rand() % 2) == 0 && self->client->weapon != FindItemByNum(KNIFE_NUM) && BOTLIB_ChangeSpecialWeapon(self, KNIFE_NUM))
 			{
@@ -199,8 +203,9 @@ qboolean BOTLIB_ChooseWeapon(edict_t* self)
 				self->client->pers.grenade_mode = 0;
 			return true;
 		}
-		// Let bots use the knives if already using
-		if (self->client->weapon == FindItemByNum(KNIFE_NUM) && BOTLIB_CheckWeaponLoadedAmmo(self, KNIFE_NUM))
+		// Let bots use the knives if already using (not the skilled, as above)
+		if (self->client->weapon == FindItemByNum(KNIFE_NUM) && BOTLIB_CheckWeaponLoadedAmmo(self, KNIFE_NUM) &&
+			!(BOTLIB_SkillLevel(self) > gi.cvar("bot_knifeskill", "7", 0)->value))
 		{
 			self->client->pers.knife_mode = 1; // Throwing knives
 			return true;

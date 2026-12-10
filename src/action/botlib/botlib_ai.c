@@ -2,6 +2,14 @@
 #include "../acesrc/acebot.h"
 #include "botlib.h"
 static qboolean bot_reacting[MAX_CLIENTS + 1];   // AIM temporary
+// the fire changes for one team only, given DN_AB (an A/B test)   // ABTEST temporary
+qboolean BOTLIB_FireAB(edict_t *self)
+{
+	const char *ab = getenv("DN_AB");
+	if (!ab)
+		return true;
+	return self->client && self->client->resp.team == atoi(ab);
+}
 static float aim_stage[MAX_CLIENTS + 1][3];   // AIM temporary
 static float aim_err_now(edict_t *self)
 {
@@ -1058,6 +1066,11 @@ void BOTLIB_BotInputToUserCommand(edict_t* ent, bot_input_t* bi, usercmd_t* ucmd
 				// speed at once - fights jerked (the turn rate changing 20+
 				// degrees a frame in 12% of fight frames, players 7.5%)
 				float acc = gi.cvar("bot_turnaccel", "18", 0)->value * (0.5f + 0.07f * BOTLIB_SkillLevel(ent) + 0.1f * max(BOTLIB_SkillLevel(ent) - 7, 0));     // by skill: x0.5 at 0, about x1 at 7, x1.5 at 10
+				// a man in sight over skill 7: a quicker flick on to him
+				// ("bot_flick", the rate's change x2 at 10) - half the rifle
+				// frames 20+ degrees off him were the sighting's first 0.2 s
+				if (ent->bot.see_enemies && BOTLIB_FireAB(ent))
+					acc *= 1 + (gi.cvar("bot_flick", "2", 0)->value - 1) * Q_clipf((BOTLIB_SkillLevel(ent) - 7) / 3, 0, 1);
 				if (acc > 0) {
 					float lo = last_turn[me] - acc, hi = last_turn[me] + acc;
 					turn = turn < lo ? lo : turn > hi ? hi : turn;
@@ -1560,6 +1573,7 @@ void BOTLIB_Think(edict_t* self)
 
 	}
 
+
 	// players fire once they are about on him, not only dead on
 	// ("bot_spray", degrees off the aim; they fire in 14% of frames, the
 	// bot library's bots in 5%)
@@ -1568,6 +1582,21 @@ void BOTLIB_Think(edict_t* self)
 		// 10 degrees off at 500 units misses by 88, and loose fire lost
 		// the bots their rounds
 		float spray = gi.cvar("bot_spray", "10", 0)->value * (1.4f - 0.12f * BOTLIB_SkillLevel(self));
+		{
+			// - and whenever the shot lands on him: within "bot_firebody"
+			// (20) units of his middle at his distance, an angle that
+			// grows as he nears (4.6 degrees at 250, 1.1 at 1000). Half the
+			// rifle frames with him in sight went unfired, off by 2-10
+			// degrees at close range
+			float dist = max(Distance(self->s.origin, self->enemy->s.origin), 32.0f);
+			float body = RAD2DEG(atanf(gi.cvar("bot_firebody", "20", 0)->value / dist));
+			// a held trigger on an automatic, as players hold it tracking
+			// him: twice that while it is firing ("bot_firehold")
+			int tn = self->client->weapon ? self->client->weapon->typeNum : 0;
+			if ((tn == M4_NUM || tn == MP5_NUM) && self->client->weaponstate == WEAPON_FIRING)
+				body *= BOTLIB_FireAB(self) ? gi.cvar("bot_firehold", "3", 0)->value : 2;
+			spray = max(spray, body);
+		}
 		if (spray > 0) {
 			vec3_t fwd, to, ang = { self->bot.bi.viewangles[PITCH], self->bot.bi.viewangles[YAW], 0 };
 			AngleVectors(ang, fwd, NULL, NULL);
@@ -1587,7 +1616,7 @@ void BOTLIB_Think(edict_t* self)
 			if (self->bot.see_enemies && self->bot.enemy_in_xhair)
 				seen_at[me] = level.framenum;
 			else if (!self->bot.see_enemies && seen_at[me] &&
-				level.framenum - seen_at[me] <= gi.cvar("bot_keepfire", "0", 0)->value * HZ &&
+				level.framenum - seen_at[me] <= (BOTLIB_FireAB(self) ? gi.cvar("bot_keepfire2", "0.5", 0)->value : 0.3f) * HZ &&
 				(self->client->weaponstate == WEAPON_READY || self->client->weaponstate == WEAPON_FIRING) &&
 				self->client->weapon && self->client->weapon->typeNum != SNIPER_NUM && self->client->weapon->typeNum != GRENADE_NUM &&
 				self->client->weapon->typeNum != KNIFE_NUM && self->client->weapon->typeNum != HC_NUM &&
