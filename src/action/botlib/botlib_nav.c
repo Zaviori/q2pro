@@ -2010,6 +2010,8 @@ qboolean BOTLIB_DijkstraPath(edict_t* ent, int from, int to, qboolean path_rando
 
 			if (nodes[atNode].links[i].targetNodeType == NODE_POI_LOOKAT) // POI look at nodes are not real links
 				continue;
+			if (BOTLIB_MoveTooHard(ent, atNode, newNode))
+				continue;       // one of the players' jumps, too hard for its skill
 
 			// Check if the node can be seen by enemy's path
 			//if (BOTLIB_NodeCanSeeEnemyPath(ent, atNode)) continue;

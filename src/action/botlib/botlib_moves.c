@@ -43,6 +43,7 @@ static struct {
 	int         head[MV_HASH];
 	int         *next;
 	int         *made, *failed;         // per move, this map
+	float       *diff;                  // how hard, as the share of the map's moves easier (mv_rate)
 } mv;
 
 typedef enum { MV_IDLE, MV_APPROACH, MV_BACKUP_RUN, MV_FLIGHT, MV_CLIMB, MV_DESCEND } mv_phase_t;
@@ -96,6 +97,7 @@ void BOTLIB_MovesClear(void)
 	free(mv.next);
 	free(mv.made);
 	free(mv.failed);
+	free(mv.diff);
 	memset(&mv, 0, sizeof(mv));
 	for (int i = 0; i <= MAX_CLIENTS; i++)
 		mv_bot[i].move = -1;
@@ -145,6 +147,47 @@ void BOTLIB_MovesSave(void)
 	gi.cprintf(NULL, PRINT_HIGH, "moves: %d written to %s\n", mv.count, path);
 }
 
+/*
+ * Difficulty of the players' jumps for bots of a skill, as the pieces'
+ * (botlib_opening.c op_rate_all): a double jump weighs 2, the run-up a
+ * point per 300 u/s it needs, the climb a point per 100 up; a ladder
+ * nothing. Rated as the share of the map's moves scoring lower, a bot
+ * plans no path over one rated above its BOTLIB_PathSkillCap.
+ */
+static void mv_rate(void)
+{
+	free(mv.diff);
+	mv.diff = calloc(mv.count ? mv.count : 1, sizeof(float));
+	float *raw = malloc(sizeof(float) * (mv.count ? mv.count : 1));
+	if (!mv.diff || !raw) {
+		free(raw);
+		return;
+	}
+	for (int i = 0; i < mv.count; i++) {
+		const bot_move_t *m = &mv.moves[i];
+		raw[i] = m->kind != BOT_MOVE_JUMP ? 0 : (m->z2 > 0 ? 2 : 0) + m->speed / 300 + max(m->b[2] - m->a[2], 0) / 100;
+	}
+	int hard = 0;
+	for (int i = 0; i < mv.count; i++) {
+		int lower = 0;
+		for (int j = 0; j < mv.count; j++)
+			lower += raw[j] < raw[i];
+		mv.diff[i] = (float)lower / mv.count;
+		hard += mv.diff[i] > 0.79f;
+	}
+	free(raw);
+	gi.dprintf("mv_rate: %d moves rated for %s, %d above a skill 7 bot's\n", mv.count, level.mapname, hard);
+}
+
+// is the link from->to one of the players' jumps too hard for this bot
+qboolean BOTLIB_MoveTooHard(edict_t *ent, int from, int to)
+{
+	if (!mv.count || !mv.diff || !ent || !ent->is_bot)
+		return false;
+	int i = mv_find(from, to);
+	return i >= 0 && mv.diff[i] > BOTLIB_PathSkillCap(ent);
+}
+
 static void mv_load(void)
 {
 	char path[MAX_OSPATH], line[512];
@@ -157,6 +200,7 @@ static void mv_load(void)
 	free(mv.next);
 	free(mv.made);
 	free(mv.failed);
+	free(mv.diff);
 	memset(&mv, 0, sizeof(mv));
 	for (int i = 0; i <= MAX_CLIENTS; i++)
 		mv_bot[i].move = -1;
@@ -193,6 +237,7 @@ static void mv_load(void)
 	mv_index();
 	if (mv.count)
 		gi.dprintf("%s: %d jumps and ladders for %s\n", __func__, mv.count, level.mapname);
+		mv_rate();
 }
 
 // the move keys for a horizontal direction, against the view's yaw
@@ -324,6 +369,17 @@ qboolean BOTLIB_MoveActive(edict_t *ent)
 		return false;
 	if (m->kind == BOT_MOVE_JUMP && fabsf(ent->s.origin[2] - m->a[2]) > MV_FLOOR_Z)
 		return false;   // the takeoff is on another floor
+	if (m->kind == BOT_MOVE_JUMP && ent->client->leg_damage)
+		return false;   // cannot jump with leg damage
+	if (mv.diff && mv.diff[i] > BOTLIB_PathSkillCap(ent)) {
+		// too hard a jump for its skill, on a path not planned around it
+		// (a round's opening route, say): a fresh path
+		if (ent->bot.goal_node != INVALID) {
+			ent->bot.state = BOT_MOVE_STATE_NAV;
+			ent->bot.goal_node = INVALID;
+		}
+		return false;
+	}
 	if (m->kind != BOT_MOVE_JUMP && mv_dist_xy(ent->s.origin, m->a) > 96)
 		return false;   // a ladder: the bot library walks it there
 	mv_bot[me].move = i;
@@ -479,8 +535,8 @@ static qboolean mv_ledge(edict_t *ent, const vec3_t a, const vec3_t b, vec3_t le
 static qboolean mv_dj_launch(edict_t *ent, const bot_move_t *m)
 {
 	int me = ent - g_edicts;
-	if (gi.cvar("bot_dj_launch", "1", 0)->value <= 0 || !ent->groundentity)
-		return false;
+	if (gi.cvar("bot_dj_launch", "1", 0)->value <= 0 || !ent->groundentity || (ent->client && ent->client->leg_damage))
+		return false;     // (with leg damage a player cannot jump at all)
 	static const float clears[] = { DJ_CLEAR, 96, 140 };
 	const char *how = NULL;
 	for (int c = 0; c < 3 && !how; c++)
@@ -533,7 +589,7 @@ static qboolean mv_jump(edict_t *ent, int me, const bot_move_t *m, bot_input_t *
 	if (mv_bot[me].phase == MV_FLIGHT && mv_bot[me].via) {
 		// down on the ledge of a launched double jump: the second jump
 		mv_bot[me].via = false;
-		if (mv_arc(ent, m->b, 24) || mv_arc(ent, m->b, DJ_CLEAR) || mv_arc(ent, m->b, 96)) {
+		if (!ent->client->leg_damage && (mv_arc(ent, m->b, 24) || mv_arc(ent, m->b, DJ_CLEAR) || mv_arc(ent, m->b, 96))) {
 			ucmd->upmove = 0;
 			mv_view(bi, ucmd, mv_yaw_to(ent->s.origin, m->b), 0);
 			return true;

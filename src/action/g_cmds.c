@@ -1277,6 +1277,28 @@ static void Cmd_Wave_f (edict_t * ent)
 Cmd_Say_f
 ==================
 */
+/*
+ * "!botskill <0-10>" in chat sets every bot's skill and bot_skill for the
+ * ones to come; "!botskill" alone tells it. Anyone may: a test server's.
+ */
+static void Cmd_BotSkillChat(edict_t *ent, const char *arg)
+{
+	while (*arg == ' ')
+		arg++;
+	if (!*arg || !strchr("0123456789.", *arg)) {
+		gi.bprintf(PRINT_HIGH, "Bot skill is %g (0-10)\n", bot_skill->value);
+		return;
+	}
+	float v = Q_clipf(atof(arg), 0, MAX_BOTSKILL);
+	gi.cvar_forceset("bot_skill", va("%g", v));
+	for (int i = 1; i <= game.maxclients; i++) {
+		edict_t *e = g_edicts + i;
+		if (e->inuse && e->is_bot)
+			e->bot.skill.overall = v;
+	}
+	gi.bprintf(PRINT_HIGH, "%s set the bot skill to %g\n", ent->client->pers.netname, v);
+}
+
 void Cmd_Say_f (edict_t * ent, qboolean team, qboolean arg0, qboolean partner_msg)
 {
 	int j, offset_of_text;
@@ -1456,6 +1478,8 @@ void Cmd_Say_f (edict_t * ent, qboolean team, qboolean arg0, qboolean partner_ms
 		text[254] = 0;
 
 	show_info = ! strncmp( text + offset_of_text, "!actionversion", 14 );
+	if (!Q_strncasecmp(text + offset_of_text, "!botskill", 9))
+		Cmd_BotSkillChat(ent, text + offset_of_text + 9);
 
 	//if( IS_ALIVE(ent) )  // Disabled so we parse dead chat too.
 	{

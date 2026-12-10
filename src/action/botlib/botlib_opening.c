@@ -843,8 +843,8 @@ static void op_rate_all(void)
 	free(sorted);
 }
 
-// may this bot take up the piece, at its skill
-static qboolean op_allowed(edict_t *self, int i)
+// the hardest rating a bot of its skill takes up (2: any)
+float BOTLIB_PathSkillCap(edict_t *self)
 {
 	static cvar_t *on, *base, *step;
 	if (!on) {
@@ -853,9 +853,15 @@ static qboolean op_allowed(edict_t *self, int i)
 		step = gi.cvar("bot_pathskill_step", "0.07", 0);
 	}
 	if (on->value <= 0)
-		return true;
+		return 2;
 	float skill = self->bot.skill.overall > 0 ? self->bot.skill.overall : bot_skill ? bot_skill->value : MAX_BOTSKILL;
-	return op.runs[i].diff <= base->value + skill * step->value;
+	return base->value + skill * step->value;
+}
+
+// may this bot take up the piece, at its skill
+static qboolean op_allowed(edict_t *self, int i)
+{
+	return op.runs[i].diff <= BOTLIB_PathSkillCap(self);
 }
 
 static void OP_LoadAll(void)
@@ -1664,7 +1670,8 @@ static void op_track(edict_t *self, const op_run_t *r, int t, int k, const vec3_
 	// correction; mid-air only his own second jump off a ledge is given,
 	// should the bot not make it itself. Set each frame in the air, the
 	// arcs kicked and dipped
-	if (!self->groundentity && gi.cvar("bot_airphysics", "1", 0)->value > 0) {
+	// (none of it with leg damage: a player so hit cannot jump at all)
+	if (!self->groundentity && !self->client->leg_damage && gi.cvar("bot_airphysics", "1", 0)->value > 0) {
 		float rk = (pk[2] - pt[2]) * 10, rt = rk;
 		if (t > 0) {
 			vec3_t pp;
@@ -1695,7 +1702,7 @@ static void op_track(edict_t *self, const op_run_t *r, int t, int k, const vec3_
 	// the launch, aimed: as he leaves the ground (or the bot, still down,
 	// is late for it) the velocity that lands where he landed, when he did,
 	// under gravity alone - the flight after is the player movement's
-	if (self->groundentity && he_air && gi.cvar("bot_airphysics", "1", 0)->value > 0) {
+	if (self->groundentity && he_air && !self->client->leg_damage && gi.cvar("bot_airphysics", "1", 0)->value > 0) {
 		int L = k;
 		while (L + 1 < r->n && !(r->f[L].flags & OPF_GROUND))
 			L++;
