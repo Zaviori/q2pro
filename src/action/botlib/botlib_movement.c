@@ -670,8 +670,18 @@ qboolean BOTLIB_ChangeBotAngleYawPitch(edict_t* ent, vec3_t move_vector, qboolea
 	move_ratio /= turn_speed_factor; // Slow turn speed by a factor of
 	//rekkie -- e
 
-	if (yaw)
-		ent->bot.bi.viewangles[YAW] = anglemod(current_yaw + yaw_move * move_ratio);
+	if (yaw) {
+		float step = yaw_move * move_ratio;
+		// a hand on a mouse: a big turn over a few frames, not one
+		// ("bot_aimturn": what is asked past 25 degrees taken 0.4, 60 at most)
+		if (gi.cvar("bot_aimturn", "0", 0)->value > 0 && fabsf(step) > 25) {
+			float a = 25 + (fabsf(step) - 25) * 0.4f;
+			if (a > 60)
+				a = 60;
+			step = step > 0 ? a : -a;
+		}
+		ent->bot.bi.viewangles[YAW] = anglemod(current_yaw + step);
+	}
 	if (pitch)
 		ent->bot.bi.viewangles[PITCH] = anglemod(current_pitch + pitch_move * move_ratio);
 

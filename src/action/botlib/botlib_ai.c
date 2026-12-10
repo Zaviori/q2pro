@@ -1411,6 +1411,39 @@ void BOTLIB_Think(edict_t* self)
 
 	}
 
+	// players fire once they are about on him, not only dead on
+	// ("bot_spray", degrees off the aim; they fire in 14% of frames, the
+	// bot library's bots in 5%)
+	if (self->bot.see_enemies && !self->bot.enemy_in_xhair && self->enemy) {
+		float spray = gi.cvar("bot_spray", "10", 0)->value;
+		if (spray > 0) {
+			vec3_t fwd, to, ang = { self->bot.bi.viewangles[PITCH], self->bot.bi.viewangles[YAW], 0 };
+			AngleVectors(ang, fwd, NULL, NULL);
+			VectorSubtract(self->enemy->s.origin, self->s.origin, to);
+			VectorNormalize(to);
+			if (DotProduct(fwd, to) >= cosf(DEG2RAD(spray)))
+				self->bot.enemy_in_xhair = true;
+		}
+	}
+
+	// players keep firing a moment after he is gone round the corner, at
+	// where he was ("bot_keepfire", seconds)
+	{
+		static int seen_at[MAX_CLIENTS + 1];
+		int me = self - g_edicts;
+		if (me >= 1 && me <= MAX_CLIENTS) {
+			if (self->bot.see_enemies && self->bot.enemy_in_xhair)
+				seen_at[me] = level.framenum;
+			else if (!self->bot.see_enemies && seen_at[me] &&
+				level.framenum - seen_at[me] <= gi.cvar("bot_keepfire", "0", 0)->value * HZ &&
+				(self->client->weaponstate == WEAPON_READY || self->client->weaponstate == WEAPON_FIRING) &&
+				self->client->weapon && self->client->weapon->typeNum != SNIPER_NUM && self->client->weapon->typeNum != GRENADE_NUM &&
+				self->client->weapon->typeNum != KNIFE_NUM && self->client->weapon->typeNum != HC_NUM &&
+				!(teamplay->value && lights_camera_action > 0))
+				self->bot.bi.actionflags |= ACTION_ATTACK;
+		}
+	}
+
 	if (self->bot.see_enemies)
 	{
 		if (self->bot.enemy_in_xhair)
@@ -1463,8 +1496,10 @@ end_think:
 		// on a new press only, and a frame's commands are all the same)
 		qboolean pulse = BOTLIB_OpeningPulse(self);
 		if (getenv("DN_POS") && self->health > 0 && team_round_going)    // POS temporary
-			gi.dprintf("POS %d c%d %.0f %.0f %.0f %.0f %d %d %d\n", (int)level.framenum, (int)(self - g_edicts), self->s.origin[0], self->s.origin[1], self->s.origin[2],
-				sqrtf(self->velocity[0] * self->velocity[0] + self->velocity[1] * self->velocity[1]), BOTLIB_OpeningActive(self), self->bot.see_enemies, BOTLIB_FightActive(self));
+			gi.dprintf("POS %d c%d %.0f %.0f %.0f %.0f %d %d %d %d %d %d %.0f %.1f %.1f\n", (int)level.framenum, (int)(self - g_edicts), self->s.origin[0], self->s.origin[1], self->s.origin[2],
+				sqrtf(self->velocity[0] * self->velocity[0] + self->velocity[1] * self->velocity[1]), BOTLIB_OpeningActive(self), self->bot.see_enemies, BOTLIB_FightActive(self),
+				(ucmd.buttons & BUTTON_ATTACK) != 0, self->bot.enemy_in_xhair, self->client->weaponstate, self->bot.enemy_dist,
+				SHORT2ANGLE(ucmd.angles[YAW]), SHORT2ANGLE(ucmd.angles[PITCH]));
 		for (int st = 0; st < steps; st++) {
 			ucmd.msec = msec / steps + (st < msec % steps ? 1 : 0);
 			// jump as a player does through a hop: let go for a step after

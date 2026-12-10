@@ -306,6 +306,8 @@ static struct {
 	int     check_at;
 	int     pulse_at;
 	float   side;           // 1, or -1: the piece mirrored
+	int     fight_at;       // the last frame of the fight, +1
+	qboolean crouched;      // this engagement fought crouched
 } fg_bot[MAX_CLIENTS + 1];
 
 static void FG_Load(const char *dir)
@@ -488,10 +490,16 @@ qboolean BOTLIB_FightRun(edict_t *self, bot_input_t *bi, usercmd_t *ucmd)
 	fg_vel(pc, t, yaw, fg_bot[me].side, vd);
 	vd[2] = 0;
 	float keys = BOTLIB_BestPush(v, vd, self->groundentity != NULL, wish);
+	// a new engagement: fought crouched, as a player drops into a crouch
+	// for a duel, or not ("bot_fightcrouch": the chance; players are
+	// crouched a quarter of the time round their shots)
+	if (level.framenum - fg_bot[me].fight_at > 2 * HZ)
+		fg_bot[me].crouched = random() < gi.cvar("bot_fightcrouch", "0.4", 0)->value;
+	fg_bot[me].fight_at = level.framenum;
 	ucmd->upmove = 0;
-	if (self->groundentity && (pc->flags[t] & OPF_GROUND) && !(pc->flags[k] & OPF_GROUND) && pc->v[t][2] > 50)
+	if (self->groundentity && (pc->flags[t] & OPF_GROUND) && !(pc->flags[k] & OPF_GROUND) && pc->v[t][2] > 50 && !fg_bot[me].crouched)
 		ucmd->upmove = SPEED_RUN;       // he jumped
-	else if (pc->flags[k] & OPF_CROUCH)
+	else if ((pc->flags[k] & OPF_CROUCH) || fg_bot[me].crouched)
 		ucmd->upmove = -SPEED_RUN;
 	vec3_t angles = { 0, yaw, 0 }, forward, right;
 	AngleVectors(angles, forward, right, NULL);
@@ -621,6 +629,7 @@ static struct {
 	float   yaw, pitch;
 	int     crouch_until;   // crouched (or not) till this frame, as decided
 	qboolean crouch;
+	qboolean turning;       // on its way to the players' view; else held
 } lf_bot[MAX_CLIENTS + 1];
 
 // how often the players were crouched here, moving this way
@@ -676,8 +685,15 @@ void BOTLIB_LookField(edict_t *self, bot_input_t *bi, usercmd_t *ucmd)
 	if (pitch > 180)
 		pitch -= 360;
 	float dy = anglemod(ang[YAW] - yaw + 180) - 180, dp = ang[PITCH] - pitch;
-	dy *= bot_lookfield->value * 0.35f;
-	dp *= 0.35f;
+	// "bot_lookhold": players turn, then hold - nothing till it is 20
+	// degrees off, then round to it and held again once within 4 (it cost
+	// fights: a held view notices fewer men; off)
+	if (gi.cvar("bot_lookhold", "0", 0)->value > 0 && !lf_bot[me].turning && fabsf(dy) < 20 && fabsf(dp) < 12)
+		dy = dp = 0;
+	else
+		lf_bot[me].turning = fabsf(dy) > 4 || fabsf(dp) > 4;
+	dy *= bot_lookfield->value * 0.5f;
+	dp *= 0.5f;
 	dy = dy > 30 ? 30 : dy < -30 ? -30 : dy;
 	dp = dp > 10 ? 10 : dp < -10 ? -10 : dp;
 	float new_yaw = anglemod(yaw + dy), new_pitch = pitch + dp;
@@ -876,7 +892,53 @@ static qboolean fl_choose(edict_t *self, int me)
 	static cvar_t *bot_hunt;
 	if (!bot_hunt)
 		bot_hunt = gi.cvar("bot_hunt", "0.7", 0);
-	if (nc > 1 && !fleeing && random() < bot_hunt->value) {
+	// late in the round the players go looking: certain from 20 s on
+	float hunt = bot_hunt->value;
+	qboolean late = current_round_length > 20 * HZ;
+	if (late && hunt > 0)
+		hunt = 1;
+	if (late && !fleeing && nn > 0) {
+		// none of the pieces here gets it nearer him: one a little off that does
+		float now = 1e9f, best_here = 1e9f, best_near = 1e9f;
+		int bn = -1;
+		for (int i = 0; i <= num_players; i++) {
+			edict_t *o = players[i];
+			if (!o || o == self || !o->inuse || o->solid == SOLID_NOT || o->health <= 0 || OnSameTeam(self, o))
+				continue;
+			now = min(now, Distance(self->s.origin, o->s.origin));
+		}
+		for (int pass = 0; pass < 2; pass++) {
+			int cnt = pass ? nn : nc, *list = pass ? near : cand;
+			for (int c = 0; c < cnt; c++) {
+				const op_run_t *r = &op.runs[list[c]];
+				vec3_t e;
+				op_origin(&r->f[r->n - 1], e);
+				float d = 1e9f;
+				for (int i = 0; i <= num_players; i++) {
+					edict_t *o = players[i];
+					if (!o || o == self || !o->inuse || o->solid == SOLID_NOT || o->health <= 0 || OnSameTeam(self, o))
+						continue;
+					d = min(d, Distance(e, o->s.origin));
+				}
+				if (!pass)
+					best_here = min(best_here, d);
+				else if (d < best_near) {
+					vec3_t a0;
+					op_origin(&r->f[0], a0);
+					if (fl_walkable(self, a0)) {
+						best_near = d;
+						bn = list[c];
+					}
+				}
+			}
+		}
+		if (now < 1e8f && best_here > now - 50 && bn >= 0 && best_near < best_here - 100) {
+			pick = bn;
+			walk = true;
+			nc = 0;
+		}
+	}
+	if (pick < 0 && nc > 1 && !fleeing && random() < hunt) {
 		// players go to the fight: of the pieces that fit, one of those
 		// ending nearest an enemy (the quarter nearest)
 		static float d_end[4096];
@@ -908,7 +970,9 @@ static qboolean fl_choose(edict_t *self, int me)
 				cand[m++] = cand[c];
 		nc = m > 0 ? m : nc;
 	}
-	if (nc)
+	if (pick >= 0)
+		;
+	else if (nc)
 		pick = cand[rand() % nc];
 	else if (nn) {
 		// the nearest few that can be walked to in a straight line

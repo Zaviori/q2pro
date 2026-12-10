@@ -14,7 +14,7 @@ if [ "$LIB" = stock ]; then
   rm -f $B/action/bots/nav/gangsta.*
   set -- +set bot_navautogen 1 "$@"
 else
-  ln -sfn $S/base5/action/gamex86_64.so $B/action/gamex86_64.so
+  ln -sfn ${LIBSO:-$S/base5/action/gamex86_64.so} $B/action/gamex86_64.so
   cp $S/nav/gangsta.* $B/action/bots/nav/
 fi
 mkdir -p $S/games $B/action/demos
