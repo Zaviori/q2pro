@@ -37,7 +37,7 @@ def angd(a, b):
     return d if d <= 180 else 360 - d
 
 
-MEASURES = ["place", "place by time", "jump height", "speed", "vertical", "stops", "turn", "pitch", "move vs look", "path bend", "crouch",
+MEASURES = ["place", "place by time", "round pace", "jump height", "speed", "vertical", "stops", "turn", "pitch", "move vs look", "path bend", "crouch",
             "fight feet", "fight crouch", "fight turn"]
 
 
@@ -71,6 +71,7 @@ def features(trails):
             age = k - 41
             tb = 0 if age < 50 else 1 if age < 150 else 2 if age < 300 else 3
             out["place by time"][(tb, int(b[1] // 192), int(b[2] // 192), int(b[3] // 96))] += 1
+            out["round pace"][min(age // 50, 12)] += 1
             out["speed"][min(int(sp // 25), 24)] += 1
             out["vertical"][max(-8, min(8, int(round(vz / 100))))] += 1
             turn = angd(b[5], a[5])
@@ -113,6 +114,20 @@ def features(trails):
 
 
 def overlap(a, b):
+    if a and isinstance(next(iter(a)), tuple) and len(next(iter(a))) == 4:
+        # place by time: the place within each time window, weighted by the
+        # players' share of it (the shares themselves are "round pace")
+        ta = sum(a.values())
+        tot = 0.0
+        for w in {k[0] for k in a}:
+            aw = collections.Counter({k: v for k, v in a.items() if k[0] == w})
+            bw = collections.Counter({k: v for k, v in b.items() if k[0] == w})
+            tot += sum(aw.values()) / ta * overlap_plain(aw, bw)
+        return tot
+    return overlap_plain(a, b)
+
+
+def overlap_plain(a, b):
     ta, tb = sum(a.values()), sum(b.values())
     if not ta or not tb:
         return 0.0
@@ -181,6 +196,9 @@ def main():
         total.append(r)
         print(f"{m:14} {sts} {b:6.2f} {bb:8.2f} {100 * r:5.0f}%")
     print(f"{'MATCH':14} {'':6} {'':8} {100 * sum(total) / len(total):5.0f}%")
+    fb = sum(bf["fight crouch"].values()) / max(bn, 1)
+    fp = sum(pf["fight crouch"].values()) / max(pn, 1)
+    print(f"within a second of a shot: bots {100 * fb:.0f}% of the time, players {100 * fp:.0f}%")
 
 
 if __name__ == "__main__":

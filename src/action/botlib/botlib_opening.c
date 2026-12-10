@@ -69,6 +69,8 @@ static struct {
 	int     slow;           // frames running it has stood about (under 50 u/s, nobody in sight)
 	qboolean approach;      // on its way to the start of a piece a little off
 	int     approach_until;
+	int     view_run, view_t0;  // the piece the view offset was taken for
+	float   view_dyaw, view_dpitch; // the bot's view less his at the piece's start, fading
 	int     plan[8];        // a chain of pieces to play (a flank), and where in it
 	int     plan_n, plan_i;
 	edict_t *plan_enemy;
@@ -525,6 +527,7 @@ typedef struct {
 	long long key;          // -1 free
 	float   v[3];
 	int     n;
+	int     crouched;       // of the n, frames he was crouched
 } lf_cell_t;
 
 static lf_cell_t *lf;
@@ -575,8 +578,11 @@ static void LF_Build(void)
 			lf_cell_t *c = lf_find(lf_key(o, oct), true);
 			if (!c)
 				continue;
-			if (!c->n)
+			if (!c->n) {
 				VectorClear(c->v);
+				c->crouched = 0;
+			}
+			c->crouched += (a->flags & OPF_CROUCH) != 0;
 			VectorSet(ang, a->pitch * 0.1f, a->yaw * 0.1f, 0);
 			AngleVectors(ang, fwd, NULL, NULL);
 			VectorAdd(c->v, fwd, c->v);
@@ -613,7 +619,42 @@ static qboolean lf_view(const vec3_t o, int oct, vec3_t ang)
 static struct {
 	int     at;             // the frame the view was last set, +1
 	float   yaw, pitch;
+	int     crouch_until;   // crouched (or not) till this frame, as decided
+	qboolean crouch;
 } lf_bot[MAX_CLIENTS + 1];
+
+// how often the players were crouched here, moving this way
+static float lf_crouch_rate(const vec3_t o, int oct)
+{
+	int n = 0, c = 0;
+	for (int dx = -1; dx <= 1; dx++)
+		for (int dy = -1; dy <= 1; dy++) {
+			vec3_t p = { o[0] + dx * FL_CELL, o[1] + dy * FL_CELL, o[2] };
+			lf_cell_t *cell = lf_find(lf_key(p, oct), false);
+			if (cell && cell->n) {
+				n += cell->n;
+				c += cell->crouched;
+			}
+		}
+	return n >= 5 ? (float)c / n : -1;
+}
+
+// The bot library moving it: crouched as often as the players were there
+void BOTLIB_CrouchField(edict_t *self, usercmd_t *ucmd)
+{
+	int me = self - g_edicts;
+	if (me < 1 || me > MAX_CLIENTS || !lf || gi.cvar("bot_crouchfield", "1", 0)->value <= 0)
+		return;
+	if (ucmd->upmove > 0 || !self->groundentity)
+		return;         // a jump, or up already
+	if (level.framenum >= lf_bot[me].crouch_until) {
+		float rate = lf_crouch_rate(self->s.origin, lf_oct(self->velocity[0], self->velocity[1]));
+		lf_bot[me].crouch = rate > 0 && random() < rate;
+		lf_bot[me].crouch_until = level.framenum + (int)((0.6f + random()) * HZ);
+	}
+	if (lf_bot[me].crouch)
+		ucmd->upmove = -SPEED_RUN;
+}
 
 void BOTLIB_LookField(edict_t *self, bot_input_t *bi, usercmd_t *ucmd)
 {
@@ -832,6 +873,41 @@ static qboolean fl_choose(edict_t *self, int me)
 			}
 	int pick = -1;
 	qboolean walk = false;
+	static cvar_t *bot_hunt;
+	if (!bot_hunt)
+		bot_hunt = gi.cvar("bot_hunt", "0.7", 0);
+	if (nc > 1 && !fleeing && random() < bot_hunt->value) {
+		// players go to the fight: of the pieces that fit, one of those
+		// ending nearest an enemy (the quarter nearest)
+		static float d_end[4096];
+		for (int c = 0; c < nc; c++) {
+			const op_run_t *r = &op.runs[cand[c]];
+			vec3_t e;
+			op_origin(&r->f[r->n - 1], e);
+			float best = 1e9f;
+			for (int i = 0; i <= num_players; i++) {
+				edict_t *o = players[i];
+				if (!o || o == self || !o->inuse || o->solid == SOLID_NOT || o->health <= 0 || OnSameTeam(self, o))
+					continue;
+				float d = Distance(e, o->s.origin);
+				if (d < best)
+					best = d;
+			}
+			d_end[c] = best;
+		}
+		// the quarter nearest: partial selection by a threshold
+		float lo = 1e9f, hi = 0;
+		for (int c = 0; c < nc; c++) {
+			lo = min(lo, d_end[c]);
+			hi = max(hi, d_end[c]);
+		}
+		float cut = lo + (hi - lo) * 0.25f;
+		int m = 0;
+		for (int c = 0; c < nc; c++)
+			if (d_end[c] <= cut)
+				cand[m++] = cand[c];
+		nc = m > 0 ? m : nc;
+	}
 	if (nc)
 		pick = cand[rand() % nc];
 	else if (nn) {
@@ -1240,8 +1316,8 @@ float BOTLIB_BestPush(const vec3_t v, const vec3_t vd, qboolean ground, vec3_t w
  * a bot's own makes, a speed it has not built up, a push off course -
  * the bot is carried along his track: its velocity set to arrive where
  * he was a frame on (the movement still runs it, so no wall is passed).
- * "bot_track" 0: never; 1 (the default): only off his track or in his
- * jumps; 2: always.
+ * "bot_track" 0: never; 1: only off his track or in his jumps; 2 (the
+ * default, scored best): always.
  */
 #define TRACK_OFF_XY    24      // this far beside him: back on
 #define TRACK_OFF_Z     6       // in his jump, this far above or below
@@ -1250,7 +1326,7 @@ static void op_track(edict_t *self, const op_run_t *r, int t, int k, const vec3_
 {
 	static cvar_t *bot_track;
 	if (!bot_track)
-		bot_track = gi.cvar("bot_track", "1", 0);
+		bot_track = gi.cvar("bot_track", "2", 0);
 	if (bot_track->value <= 0 || k == t)
 		return;
 	const op_frame_t *ft = &r->f[t], *fk = &r->f[k];
@@ -1265,7 +1341,9 @@ static void op_track(edict_t *self, const op_run_t *r, int t, int k, const vec3_
 	if (!fix_xy && !fix_z)
 		return;
 	if (fix_xy) {
-		vec3_t v = { (pk[0] - self->s.origin[0]) * 10, (pk[1] - self->s.origin[1]) * 10, 0 };
+		// his velocity, and of the way back to him "bot_track_gain"/10 a frame
+		float gain = gi.cvar("bot_track_gain", "10", 0)->value;
+		vec3_t v = { (pk[0] - pt[0]) * 10 + (pt[0] - self->s.origin[0]) * gain, (pk[1] - pt[1]) * 10 + (pt[1] - self->s.origin[1]) * gain, 0 };
 		float l = VectorLength(v);
 		if (l > 1000)
 			VectorScale(v, 1000 / l, v);
@@ -1333,8 +1411,19 @@ void BOTLIB_OpeningRun(edict_t *self, bot_input_t *bi, usercmd_t *ucmd)
 		bi->viewangles[YAW] = anglemod(bi->viewangles[YAW] + turn);
 		bi->viewangles[PITCH] = ang[PITCH] > 180 ? ang[PITCH] - 360 : ang[PITCH];
 	} else {
-		bi->viewangles[YAW] = anglemod(fk->yaw * 0.1f);
-		bi->viewangles[PITCH] = fk->pitch * 0.1f;
+		// his view - from the bot's own, blended in: a piece taken up
+		// does not snap the view round to where he looked
+		if (op_bot[me].view_run != op_bot[me].run || op_bot[me].view_t0 != op_bot[me].t0) {
+			op_bot[me].view_run = op_bot[me].run;
+			op_bot[me].view_t0 = op_bot[me].t0;
+			float p0 = bi->viewangles[PITCH] > 180 ? bi->viewangles[PITCH] - 360 : bi->viewangles[PITCH];
+			op_bot[me].view_dyaw = anglemod(bi->viewangles[YAW] - fk->yaw * 0.1f + 180) - 180;
+			op_bot[me].view_dpitch = p0 - fk->pitch * 0.1f;
+		}
+		op_bot[me].view_dyaw *= 0.55f;
+		op_bot[me].view_dpitch *= 0.55f;
+		bi->viewangles[YAW] = anglemod(fk->yaw * 0.1f + op_bot[me].view_dyaw);
+		bi->viewangles[PITCH] = fk->pitch * 0.1f + op_bot[me].view_dpitch;
 	}
 	ucmd->angles[YAW] = ANGLE2SHORT(bi->viewangles[YAW]);
 	ucmd->angles[PITCH] = ANGLE2SHORT(bi->viewangles[PITCH]);

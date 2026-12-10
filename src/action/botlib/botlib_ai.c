@@ -538,6 +538,36 @@ static void BOTLIB_Hop(edict_t *ent, bot_input_t *bi, usercmd_t *ucmd, qboolean 
 	BOTLIB_HopRunOut(ent, bi, ucmd);
 }
 
+// A jump or a ladder of the players' (botlib_moves.c) with an enemy in
+// sight: the move has the feet, the aim stays on him - the move turns the
+// view its own way, so its keys are turned back to the aim's
+static qboolean BOTLIB_MoveRunAimed(edict_t *ent, bot_input_t *bi, usercmd_t *ucmd)
+{
+	vec3_t aim;
+	VectorCopy(bi->viewangles, aim);
+	if (!BOTLIB_MoveRun(ent, bi, ucmd))
+		return false;
+	if (!ent->bot.see_enemies || !BOTLIB_MoveIsJump(ent))
+		return true;        // (a ladder is climbed by the view on it)
+	vec3_t a0 = { 0, bi->viewangles[YAW], 0 }, a1 = { 0, aim[YAW], 0 }, f0, r0, f1, r1, wish;
+	AngleVectors(a0, f0, r0, NULL);
+	AngleVectors(a1, f1, r1, NULL);
+	for (int i = 0; i < 3; i++)
+		wish[i] = f0[i] * ucmd->forwardmove + r0[i] * ucmd->sidemove;
+	float fm = DotProduct(wish, f1), sm = DotProduct(wish, r1);
+	float big = max(fabsf(fm), fabsf(sm));
+	if (big > SPEED_RUN) {
+		fm *= SPEED_RUN / big;
+		sm *= SPEED_RUN / big;
+	}
+	ucmd->forwardmove = fm;
+	ucmd->sidemove = sm;
+	VectorCopy(aim, bi->viewangles);
+	ucmd->angles[YAW] = ANGLE2SHORT(aim[YAW]);
+	ucmd->angles[PITCH] = ANGLE2SHORT(aim[PITCH]);
+	return true;
+}
+
 void BOTLIB_BotInputToUserCommand(edict_t* ent, bot_input_t* bi, usercmd_t* ucmd, vec3_t delta_angles, int time)
 {
 	vec3_t angles, forward, right;
@@ -855,7 +885,7 @@ void BOTLIB_BotInputToUserCommand(edict_t* ent, bot_input_t* bi, usercmd_t* ucmd
 
 	if (opening)
 		BOTLIB_OpeningRun(ent, bi, ucmd);
-	else if (special_move && BOTLIB_MoveRun(ent, bi, ucmd))
+	else if (special_move && BOTLIB_MoveRunAimed(ent, bi, ucmd))
 		;
 	else if (ent->bot.see_enemies && ent->enemy && !(bi->actionflags & (ACTION_JUMPPAD | ACTION_BOXJUMP)) && BOTLIB_FightRun(ent, bi, ucmd))
 		;       // the fight: a player's feet under botlib's aim
@@ -864,23 +894,35 @@ void BOTLIB_BotInputToUserCommand(edict_t* ent, bot_input_t* bi, usercmd_t* ucmd
 			BOTLIB_FightDone(ent);
 		BOTLIB_Hop(ent, bi, ucmd, fired);
 		BOTLIB_LookField(ent, bi, ucmd);        // looking where the players look
+		BOTLIB_CrouchField(ent, ucmd);          // and crouched where they crouch
 	}
 
 	// the view as a hand on a mouse turns it: the bot library snaps it
-	// round in one frame, players seldom turn more than 45 degrees in a
+	// round in one frame, players seldom turn more than 30 degrees in a
 	// tenth of a second (0.1% of their frames turn 90 or more)
 	{
 		static float sent_yaw[MAX_CLIENTS + 1];
 		static int sent_at[MAX_CLIENTS + 1];
 		int me = ent - g_edicts;
-		if (me >= 1 && me <= MAX_CLIENTS && gi.cvar("bot_turnlimit", "1", 0)->value > 0) {
+		if (getenv("DN_TURN") && me >= 1 && me <= MAX_CLIENTS && sent_at[me] == level.framenum) {     // TURN temporary
+			float d = anglemod(bi->viewangles[YAW] - sent_yaw[me] + 180) - 180;
+			if (fabsf(d) > 90)
+				gi.dprintf("TURN %d c%d %.0f opening %d move %d see %d fightpiece %d\n", (int)level.framenum, me, d, opening, special_move, ent->bot.see_enemies, BOTLIB_FightActive(ent));
+		}
+		if (getenv("DN_TURN") && me >= 1 && me <= MAX_CLIENTS && gi.cvar("bot_turnlimit", "0", 0)->value <= 0) {
+			sent_yaw[me] = bi->viewangles[YAW];
+			sent_at[me] = level.framenum + 1;
+		}
+		if (me >= 1 && me <= MAX_CLIENTS && gi.cvar("bot_turnlimit", "0", 0)->value > 0) {
 			if (sent_at[me] == level.framenum) {      // turned last frame: from there
 				float want = bi->viewangles[YAW];
 				float d = anglemod(want - sent_yaw[me] + 180) - 180, ad = fabsf(d);
-				if (ad > 45) {
-					float lim = 45 + (ad - 45) * 0.3f;
-					if (lim > 80)
-						lim = 80;
+				if (ad > 10) {
+					// eased: what is asked beyond 10 degrees half taken,
+					// 35 at the most (players: 30 or more in 1% of frames)
+					float lim = 10 + (ad - 10) * 0.5f;
+					if (lim > 35)
+						lim = 35;
 					float yaw = anglemod(sent_yaw[me] + (d > 0 ? lim : -lim));
 					// the keys turned back by as much: the same push in the world
 					vec3_t a0 = { 0, want, 0 }, a1 = { 0, yaw, 0 }, f0, r0, f1, r1, wish;

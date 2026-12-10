@@ -199,10 +199,17 @@ static void mv_keys(float yaw, const vec3_t wish, usercmd_t *ucmd)
 	ucmd->sidemove = SPEED_RUN * DotProduct(wish, right);
 }
 
+// the view turned to (yaw, pitch) as a mouse turns it: 45 degrees a frame
+// at the most (the keys are worked out from the view it has after)
 static void mv_view(bot_input_t *bi, usercmd_t *ucmd, float yaw, float pitch)
 {
-	bi->viewangles[YAW] = anglemod(yaw);
-	bi->viewangles[PITCH] = pitch;
+	float dy = anglemod(yaw - bi->viewangles[YAW] + 180) - 180;
+	float p0 = bi->viewangles[PITCH] > 180 ? bi->viewangles[PITCH] - 360 : bi->viewangles[PITCH];
+	float dp = pitch - p0;
+	dy = dy > 45 ? 45 : dy < -45 ? -45 : dy;
+	dp = dp > 20 ? 20 : dp < -20 ? -20 : dp;
+	bi->viewangles[YAW] = anglemod(bi->viewangles[YAW] + dy);
+	bi->viewangles[PITCH] = pitch = p0 + dp;
 	ucmd->angles[YAW] = ANGLE2SHORT(bi->viewangles[YAW]);
 	ucmd->angles[PITCH] = ANGLE2SHORT(pitch);
 }
@@ -567,6 +574,13 @@ qboolean BOTLIB_MoveRun(edict_t *ent, bot_input_t *bi, usercmd_t *ucmd)
 // is a move under way (no side effects: the think asks it before the input)
 // a double jump in flight, still rising: jump held (after a step's
 // release) so the ledge's touch jumps again
+qboolean BOTLIB_MoveIsJump(edict_t *ent)
+{
+	int me = ent - g_edicts;
+	return me >= 1 && me <= MAX_CLIENTS && mv.count && mv_bot[me].move >= 0 && mv_bot[me].move < mv.count &&
+		mv.moves[mv_bot[me].move].kind == BOT_MOVE_JUMP;
+}
+
 qboolean BOTLIB_MoveJumpHold(edict_t *ent)
 {
 	int me = ent - g_edicts;
