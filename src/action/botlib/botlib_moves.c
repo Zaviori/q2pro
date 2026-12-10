@@ -30,6 +30,9 @@
 #define MV_JUMP_TIME    6       // seconds a jump may take, run-up and all
 #define MV_LADDER_TIME  8
 #define MV_TRIES        3
+#define MV_WANDER       320     // a jump's run-up this far from the takeoff: let go
+#define MV_FLOOR_Z      64      // ...or this far over or under it
+#define MV_LAUNCH_NEAR  128     // launched from where it stands this near the takeoff
 
 static struct {
 	char        map[MAX_QPATH];
@@ -250,6 +253,15 @@ static void mv_unlink(int from, int to)
 	}
 }
 
+// let a move go, not made and not failed
+static void mv_drop(int me)
+{
+	if (getenv("DN_POS") && mv_bot[me].move >= 0)    // MVEND temporary
+		gi.dprintf("MVDROP %d c%d move %d\n", (int)level.framenum, me, mv_bot[me].move);
+	mv_bot[me].move = -1;
+	mv_bot[me].phase = MV_IDLE;
+}
+
 static void mv_end(int me)
 {
 
@@ -310,6 +322,8 @@ qboolean BOTLIB_MoveActive(edict_t *ent)
 	const bot_move_t *m = &mv.moves[i];
 	if (m->kind == BOT_MOVE_JUMP && mv_dist_xy(ent->s.origin, m->a) > 160)
 		return false;
+	if (m->kind == BOT_MOVE_JUMP && fabsf(ent->s.origin[2] - m->a[2]) > MV_FLOOR_Z)
+		return false;   // the takeoff is on another floor
 	if (m->kind != BOT_MOVE_JUMP && mv_dist_xy(ent->s.origin, m->a) > 96)
 		return false;   // a ladder: the bot library walks it there
 	mv_bot[me].move = i;
@@ -528,6 +542,23 @@ static qboolean mv_jump(edict_t *ent, int me, const bot_move_t *m, bot_input_t *
 	if (mv_bot[me].phase == MV_FLIGHT) {
 		mv_end(me);         // down again: done, made or not
 		return false;
+	}
+
+	// wandered off it, or on another floor over or under the takeoff: let
+	// it go, no failure of the jump's (they ran out the 6 s, 10 Dec 2026)
+	if (mv_dist_xy(ent->s.origin, m->a) > MV_WANDER || fabsf(ent->s.origin[2] - m->a[2]) > MV_FLOOR_Z) {
+		mv_drop(me);
+		return false;
+	}
+	// near the takeoff, an arc clear from here: off from where it stands -
+	// a double jump at once, a jump once the run-up has failed (a takeoff
+	// up a ledge, say, the run-up never reached)
+	if (mv_dist_xy(ent->s.origin, m->a) < MV_LAUNCH_NEAR && (m->z2 > 0 || mv_bot[me].tries >= 1) && mv_dj_launch(ent, m)) {
+		ucmd->upmove = 0;
+		mv_bot[me].phase = MV_FLIGHT;
+		mv_view(bi, ucmd, mv_yaw_to(ent->s.origin, m->b), 0);
+		mv_keys(bi->viewangles[YAW], d, ucmd);
+		return true;
 	}
 
 	vec3_t target;
