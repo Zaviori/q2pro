@@ -1447,8 +1447,8 @@ void BOTLIB_Think(edict_t* self)
 	}
 
 	BOTLIB_TouchingLadder(self);
-	if (!playing_opening)
-		BOTLIB_Look(self, &ucmd);
+	if (!playing_opening || self->bot.see_enemies)
+		BOTLIB_Look(self, &ucmd);       // (an opening kept through a fight: the aim is the bot library's)
 
 	BOTLIB_ChooseWeapon(self);
 
@@ -1548,6 +1548,8 @@ end_think:
 		// as a player jumps the moment he lands (the player movement jumps
 		// on a new press only, and a frame's commands are all the same)
 		qboolean pulse = BOTLIB_OpeningPulse(self);
+		if (team_round_going)
+			BOTLIB_PlaceTick(self);
 		if (getenv("DN_POS") && self->health > 0 && self->solid != SOLID_NOT && team_round_going)    // POS temporary
 			gi.dprintf("POS %d c%d %.0f %.0f %.0f %.0f %d %d %d %d %d %d %.0f %.1f %.1f %d %d\n", (int)level.framenum, (int)(self - g_edicts), self->s.origin[0], self->s.origin[1], self->s.origin[2],
 				sqrtf(self->velocity[0] * self->velocity[0] + self->velocity[1] * self->velocity[1]), BOTLIB_OpeningActive(self), self->bot.see_enemies, BOTLIB_FightActive(self),

@@ -846,6 +846,74 @@ static qboolean fl_walkable(edict_t *self, const vec3_t to)
 // movement that starts where the bot is, going about the way it is going.
 // Stood about (or backing off from someone) a piece starting a little off
 // will do as well, in any heading: it walks to it first.
+// Place balance: where the bots have been, against where the players were
+// (their recorded runs). A piece is picked weighted by how much more the
+// players were where it ends than the bots have been - the bots kept to the
+// ground floor (players are upstairs 37% of the time, the bots 19%)
+#define PB_CELLS 8192
+static float pb_player[PB_CELLS], pb_bot[PB_CELLS], pb_ptotal, pb_btotal;
+static int pb_built_for = -1;
+
+static int pb_cell(const vec3_t o)
+{
+	unsigned x = (unsigned)(int)floorf(o[0] / 192), y = (unsigned)(int)floorf(o[1] / 192), z = (unsigned)(int)floorf(o[2] / 96);
+	return (int)((x * 73856093u) ^ (y * 19349663u) ^ (z * 83492791u)) & (PB_CELLS - 1);
+}
+
+static qboolean pb_on(void)
+{
+	static cvar_t *bot_placebalance;
+	if (!bot_placebalance)
+		bot_placebalance = gi.cvar("bot_placebalance", "0", 0);
+	if (bot_placebalance->value <= 0 || !op.count)
+		return false;
+	if (pb_built_for != op.count) {
+		memset(pb_player, 0, sizeof(pb_player));
+		memset(pb_bot, 0, sizeof(pb_bot));
+		pb_ptotal = pb_btotal = 0;
+		for (int i = 0; i < op.count; i++)
+			for (int k = 0; k < op.runs[i].n; k++) {
+				vec3_t o;
+				op_origin(&op.runs[i].f[k], o);
+				pb_player[pb_cell(o)]++;
+				pb_ptotal++;
+			}
+		pb_built_for = op.count;
+	}
+	return pb_ptotal > 0;
+}
+
+// a bot's frame, alive and in the round
+void BOTLIB_PlaceTick(edict_t *self)
+{
+	if (pb_built_for < 0 || self->health <= 0 || self->solid == SOLID_NOT)
+		return;
+	pb_bot[pb_cell(self->s.origin)]++;
+	pb_btotal++;
+}
+
+static int pb_pick(const int *cand, int nc)
+{
+	static float w[4096];
+	float sum = 0;
+	for (int c = 0; c < nc; c++) {
+		const op_run_t *r = &op.runs[cand[c]];
+		vec3_t e;
+		op_origin(&r->f[r->n - 1], e);
+		int cell = pb_cell(e);
+		float ps = pb_player[cell] / pb_ptotal, bs = (pb_bot[cell] + 1) / (pb_btotal + 1);
+		w[c] = Q_clipf(sqrtf(ps / max(bs, 1e-6f)), 0.1f, 10);
+		sum += w[c];
+	}
+	float x = random() * sum;
+	for (int c = 0; c < nc; c++) {
+		x -= w[c];
+		if (x <= 0)
+			return cand[c];
+	}
+	return cand[nc - 1];
+}
+
 static qboolean fl_choose(edict_t *self, int me)
 {
 	static cvar_t *bot_flows;
@@ -998,6 +1066,8 @@ static qboolean fl_choose(edict_t *self, int me)
 	}
 	if (pick >= 0)
 		;
+	else if (nc > 1 && pb_on())
+		pick = pb_pick(cand, nc);
 	else if (nc)
 		pick = cand[rand() % nc];
 	else if (nn) {
@@ -1322,7 +1392,13 @@ static qboolean op_active(edict_t *self, int me)
 		r = &op.runs[op_bot[me].run];
 		t = 0;
 	}
-	if (t < 0 || t + 1 >= r->n || self->bot.see_enemies) {
+	// an opening is played on through an enemy in sight ("bot_openkeep"):
+	// the players' openings have their reaction to him in them, and the
+	// bot library's aim fires over it - let go, the bots ran their fights
+	// off the walkways players hold (spawned upstairs, 76% of players were
+	// still up 2 s on, the bots 45%)
+	qboolean keep = op_bot[me].run < op.nopen && gi.cvar("bot_openkeep", "0", 0)->value > 0;
+	if (t < 0 || t + 1 >= r->n || (self->bot.see_enemies && !keep)) {
 		op_let_go(self, me, t + 1 >= r->n ? "end" : "enemy");
 		return false;
 	}
@@ -1501,7 +1577,11 @@ void BOTLIB_OpeningRun(edict_t *self, bot_input_t *bi, usercmd_t *ucmd)
 
 	// the view, as his - but the last piece of a flank looks where the
 	// enemy was, turned to as a mouse turns
-	if (op_bot[me].plan_n && op_bot[me].plan_i == op_bot[me].plan_n - 1) {
+	if (self->bot.see_enemies && self->enemy) {
+		// an opening kept through a fight: the bot library's aim stays,
+		// the feet are his (the keys are worked out from the view below)
+		op_bot[me].view_run = -1;
+	} else if (op_bot[me].plan_n && op_bot[me].plan_i == op_bot[me].plan_n - 1) {
 		vec3_t d, ang;
 		VectorSubtract(op_bot[me].plan_look, self->s.origin, d);
 		vectoangles(d, ang);

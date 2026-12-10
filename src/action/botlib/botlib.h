@@ -446,6 +446,7 @@ qboolean BOTLIB_FightRun(edict_t *self, bot_input_t *bi, usercmd_t *ucmd);
 void BOTLIB_FightDone(edict_t *self);
 qboolean BOTLIB_FightActive(edict_t *self);
 qboolean BOTLIB_MoveJumpHold(edict_t *ent);
+void BOTLIB_PlaceTick(edict_t *self);
 qboolean BOTLIB_MoveIsJump(edict_t *ent);
 void BOTLIB_LookField(edict_t *self, bot_input_t *bi, usercmd_t *ucmd);
 void BOTLIB_CrouchField(edict_t *self, usercmd_t *ucmd);
