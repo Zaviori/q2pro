@@ -1512,10 +1512,68 @@ static void op_track(edict_t *self, const op_run_t *r, int t, int k, const vec3_
 	qboolean jump = he_air && (pk[2] > pt[2] + 4 || !(ft->flags & OPF_GROUND));
 	float off_z = pt[2] - self->s.origin[2];
 	qboolean always = bot_track->value >= 2;
+	// "bot_airphysics": up in the air the bot flies as a player does -
+	// gravity and the air control of its keys, nothing set. The launch
+	// (velocity set as it leaves the ground with him) is the one
+	// correction; mid-air only his own second jump off a ledge is given,
+	// should the bot not make it itself. Set each frame in the air, the
+	// arcs kicked and dipped
+	if (!self->groundentity && gi.cvar("bot_airphysics", "1", 0)->value > 0) {
+		float rk = (pk[2] - pt[2]) * 10, rt = rk;
+		if (t > 0) {
+			vec3_t pp;
+			op_origin(&r->f[t - 1], pp);
+			rt = (pt[2] - pp[2]) * 10;
+		}
+		if (rk - rt >= 150 && self->velocity[2] < rk && (rt <= 180 && rt >= -100)) {
+			// he jumped again in the air: as the movement would, +270
+			self->velocity[2] = max(self->velocity[2], 0) + 270;
+		}
+		// sideways, what air control could give a player: toward his
+		// velocity and track, 30 u/s a frame at most
+		float gain = gi.cvar("bot_track_gain", "3", 0)->value;
+		float wx = (pk[0] - pt[0]) * 10 + (pt[0] - self->s.origin[0]) * gain, wy = (pk[1] - pt[1]) * 10 + (pt[1] - self->s.origin[1]) * gain;
+		float dx = wx - self->velocity[0], dy = wy - self->velocity[1], dl = sqrtf(dx * dx + dy * dy);
+		if (dl > 30) {
+			dx *= 30 / dl;
+			dy *= 30 / dl;
+		}
+		self->velocity[0] += dx;
+		self->velocity[1] += dy;
+		return;
+	}
 	qboolean fix_xy = always || off_xy > TRACK_OFF_XY || jump;
 	qboolean fix_z = he_air && (always || (jump && fabsf(off_z) > TRACK_OFF_Z) || (self->groundentity && pk[2] > self->s.origin[2] + 10));
 	// he is down, the bot still up from his jump: down to where he landed
 	qboolean land = !he_air && !self->groundentity && (always || jump || off_z < -TRACK_OFF_Z);
+	// the launch, aimed: as he leaves the ground (or the bot, still down,
+	// is late for it) the velocity that lands where he landed, when he did,
+	// under gravity alone - the flight after is the player movement's
+	if (self->groundentity && he_air && gi.cvar("bot_airphysics", "1", 0)->value > 0) {
+		int L = k;
+		while (L + 1 < r->n && !(r->f[L].flags & OPF_GROUND))
+			L++;
+		// a jump - he went up - and a jump's flight; a walk off a ledge, a
+		// fall or a ladder is the movement's own (2 s "jumps" launched
+		// the bots skyward at 800 u/s)
+		if (r->f[L].flags & OPF_GROUND && L > t && L - t <= 12 && pk[2] > pt[2] + 4) {
+			vec3_t pl;
+			op_origin(&r->f[L], pl);
+			float T = (L - t) * 0.1f;
+			vec3_t lv = { (pl[0] - self->s.origin[0]) / T, (pl[1] - self->s.origin[1]) / T, (pl[2] - self->s.origin[2] + 0.5f * g * T * T) / T };
+			float hl = sqrtf(lv[0] * lv[0] + lv[1] * lv[1]);
+			if (hl > 1000) {
+				lv[0] *= 1000 / hl;
+				lv[1] *= 1000 / hl;
+			}
+			lv[2] = Q_clipf(lv[2], 150, 420);     // a jump's 270, a little more for his harder ones
+			VectorCopy(lv, self->velocity);
+			self->groundentity = NULL;
+			if (getenv("DN_OP"))    // OP temporary
+				gi.dprintf("LAUNCH %d c%d T %.1f v %.0f %.0f\n", (int)level.framenum, (int)(self - g_edicts), T, hl, lv[2]);
+			return;
+		}
+	}
 	if (!fix_xy && !fix_z && !land)
 		return;
 	// "bot_track_smooth": the velocity changes a frame at most as much as
@@ -1526,8 +1584,8 @@ static void op_track(edict_t *self, const op_run_t *r, int t, int k, const vec3_
 	qboolean smooth = gi.cvar("bot_track_smooth", "1", 0)->value > 0;
 	if (land) {
 		float vz = (pk[2] - self->s.origin[2]) * 10 + g * 0.05f;
-		if (smooth && vz < self->velocity[2] - 300)
-			vz = self->velocity[2] - 300;
+		if (smooth && vz < self->velocity[2] - 150)
+			vz = self->velocity[2] - 150;
 		if (vz < self->velocity[2])
 			self->velocity[2] = vz;
 	}
@@ -1572,6 +1630,21 @@ static void op_track(edict_t *self, const op_run_t *r, int t, int k, const vec3_
 			vz = 200;       // off the ground: the movement holds a body under 180 up to it
 		if (vz > 800)
 			vz = 800;
+		if (smooth && !self->groundentity) {
+			// up already: gravity flies it, nudged 40 u/s a frame at most -
+			// set outright each frame the arc kicked and dipped mid-air.
+			// His own kick up (a second jump off a ledge) is taken whole
+			float rk = (pk[2] - pt[2]) * 10, rt = rk;
+			if (t > 0) {
+				vec3_t pp;
+				op_origin(&r->f[t - 1], pp);
+				rt = (pt[2] - pp[2]) * 10;
+			}
+			if (rk - rt < 150) {
+				float lo = self->velocity[2] - 40, hi = self->velocity[2] + 40;
+				vz = vz < lo ? lo : vz > hi ? hi : vz;
+			}
+		}
 		self->velocity[2] = vz;
 		if (vz > 0)
 			self->groundentity = NULL;
