@@ -780,6 +780,69 @@ void BOTLIB_CrouchField(edict_t *self, usercmd_t *ucmd)
 		ucmd->upmove = -SPEED_RUN;
 }
 
+// The enemy it hears, with none in sight: the nearest one running without
+// slippers ("bot_hear_steps", 1000 units) or firing without a silencer
+// ("bot_hear_shots", 2000), where the sound reaches (the PHS) - over skill
+// "bot_hearskill" (5). Its view is turned there, as a player aims where
+// the steps are: the bots' first sighting of a round was a median 28
+// degrees off their aim, 55% of them gone again within 0.3 s, and they
+// fired first 2-3 s after players do (10 Dec 2026). *ang: the view to him
+static qboolean op_heard(edict_t *self, vec3_t ang)
+{
+	if (self->bot.see_enemies || !self->client || !BOTLIB_FireAB(self) || BOTLIB_SkillLevel(self) <= gi.cvar("bot_hearskill", "5", 0)->value)
+		return false;
+	float steps = gi.cvar("bot_hear_steps", "1000", 0)->value, shots = gi.cvar("bot_hear_shots", "2000", 0)->value;
+	edict_t *best = NULL;
+	float best_d = 1e9f;
+	for (int i = 1; i <= game.maxclients; i++) {
+		edict_t *e = g_edicts + i;
+		if (e == self || !e->inuse || !e->client || e->health <= 0 || e->solid != SOLID_BBOX || OnSameTeam(self, e))
+			continue;
+		float d = Distance(self->s.origin, e->s.origin);
+		if (d >= best_d)
+			continue;
+		qboolean noisy = false;
+		float sp = sqrtf(e->velocity[0] * e->velocity[0] + e->velocity[1] * e->velocity[1]);
+		if (d < steps && e->groundentity && sp > 150 && !INV_AMMO(e, SLIP_NUM))
+			noisy = true;
+		if (d < shots && (e->client->weaponstate == WEAPON_FIRING || e->client->weaponstate == WEAPON_BURSTING) && !INV_AMMO(e, SIL_NUM))
+			noisy = true;
+		if (!noisy || !gi.inPHS(self->s.origin, e->s.origin))
+			continue;
+		best = e;
+		best_d = d;
+	}
+	if (!best)
+		return false;
+	// not at him through the wall - at where he will come into view: on
+	// along his way ("bot_hear_lead", 1.5 s), the first point its eyes reach
+	// (aimed at him behind the wall the bots looked away from the corners
+	// the players' views had them on, and fired later: 4.6 s after ACTION)
+	vec3_t eyes = { self->s.origin[0], self->s.origin[1], self->s.origin[2] + self->viewheight }, p, dir;
+	float lead = gi.cvar("bot_hear_lead", "1.5", 0)->value;
+	qboolean found = false;
+	for (float t = 0; t <= lead && !found; t += 0.1f) {
+		VectorMA(best->s.origin, t, best->velocity, p);
+		p[2] = best->s.origin[2] + best->viewheight;
+		trace_t tr = gi.trace(eyes, NULL, NULL, p, self, MASK_SOLID);
+		if (tr.fraction >= 1) {
+			// and his way there is open (not through the wall he runs at)
+			trace_t tw = gi.trace(best->s.origin, best->mins, best->maxs, (vec3_t){ p[0], p[1], best->s.origin[2] }, best, MASK_PLAYERSOLID);
+			found = tw.fraction >= 1;
+			break;
+		}
+	}
+	if (!found)
+		return false;
+	VectorSubtract(p, eyes, dir);
+	vectoangles(dir, ang);
+	if (ang[PITCH] > 180)
+		ang[PITCH] -= 360;
+	if (getenv("DN_POS"))   // HEAR temporary
+		gi.dprintf("HEAR %d c%d c%d dist %.0f\n", (int)level.framenum, (int)(self - g_edicts), (int)(best - g_edicts), best_d);
+	return true;
+}
+
 void BOTLIB_LookField(edict_t *self, bot_input_t *bi, usercmd_t *ucmd)
 {
 	static cvar_t *bot_lookfield;
@@ -789,7 +852,8 @@ void BOTLIB_LookField(edict_t *self, bot_input_t *bi, usercmd_t *ucmd)
 	if (me < 1 || me > MAX_CLIENTS || !lf || bot_lookfield->value <= 0 || self->bot.see_enemies)
 		return;
 	vec3_t ang;
-	if (!lf_view(self->s.origin, lf_oct(self->velocity[0], self->velocity[1]), ang))
+	qboolean heard = op_heard(self, ang);
+	if (!heard && !lf_view(self->s.origin, lf_oct(self->velocity[0], self->velocity[1]), ang))
 		return;
 	// from the view it had: the bot library's own may have jumped
 	float yaw = bi->viewangles[YAW], pitch = bi->viewangles[PITCH];
@@ -803,11 +867,13 @@ void BOTLIB_LookField(edict_t *self, bot_input_t *bi, usercmd_t *ucmd)
 	// "bot_lookhold": players turn, then hold - nothing till it is 20
 	// degrees off, then round to it and held again once within 4 (it cost
 	// fights: a held view notices fewer men; off)
-	if (gi.cvar("bot_lookhold", "0", 0)->value > 0 && !lf_bot[me].turning && fabsf(dy) < 20 && fabsf(dp) < 12)
+	if (heard)
+		;       // on to the steps, no holding
+	else if (gi.cvar("bot_lookhold", "0", 0)->value > 0 && !lf_bot[me].turning && fabsf(dy) < 20 && fabsf(dp) < 12)
 		dy = dp = 0;
 	else
 		lf_bot[me].turning = fabsf(dy) > 4 || fabsf(dp) > 4;
-	dy *= bot_lookfield->value * 0.5f;
+	dy *= heard ? 0.5f : bot_lookfield->value * 0.5f;
 	dp *= 0.5f;
 	dy = dy > 30 ? 30 : dy < -30 ? -30 : dy;
 	dp = dp > 10 ? 10 : dp < -10 ? -10 : dp;
@@ -2222,6 +2288,7 @@ void BOTLIB_OpeningRun(edict_t *self, bot_input_t *bi, usercmd_t *ucmd)
 
 	// the view, as his - but the last piece of a flank looks where the
 	// enemy was, turned to as a mouse turns
+	vec3_t hear_ang;
 	if (self->bot.see_enemies && self->enemy) {
 		// an opening kept through a fight: the bot library's aim stays,
 		// the feet are his (the keys are worked out from the view below)
@@ -2234,6 +2301,15 @@ void BOTLIB_OpeningRun(edict_t *self, bot_input_t *bi, usercmd_t *ucmd)
 		turn = turn > 40 ? 40 : turn < -40 ? -40 : turn;
 		bi->viewangles[YAW] = anglemod(bi->viewangles[YAW] + turn);
 		bi->viewangles[PITCH] = ang[PITCH] > 180 ? ang[PITCH] - 360 : ang[PITCH];
+	} else if (op_heard(self, hear_ang)) {
+		// his feet, but its eyes on the steps it hears (op_heard); his view
+		// blended back in after
+		float turn = anglemod(hear_ang[YAW] - bi->viewangles[YAW] + 180) - 180;
+		turn = turn > 30 ? 30 : turn < -30 ? -30 : turn;
+		bi->viewangles[YAW] = anglemod(bi->viewangles[YAW] + turn * 0.5f);
+		float p0 = bi->viewangles[PITCH] > 180 ? bi->viewangles[PITCH] - 360 : bi->viewangles[PITCH];
+		bi->viewangles[PITCH] = p0 + (hear_ang[PITCH] - p0) * 0.5f;
+		op_bot[me].view_run = -1;
 	} else {
 		// his view - from the bot's own, blended in: a piece taken up
 		// does not snap the view round to where he looked

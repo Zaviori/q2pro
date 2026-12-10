@@ -1027,6 +1027,7 @@ static struct {
 	int     hurt_by, hurt_at;               // edict number and frame of the last hit taken
 	int     avoid_until[MAX_EDICTS_BOTS];   // by the enemy's edict number
 	int     noticed_at[MAX_EDICTS_BOTS];    // last frame each enemy was in the bot's notice
+	int     vis_since[MAX_EDICTS_BOTS], vis_last[MAX_EDICTS_BOTS];  // in sight unbroken: from, to
 	vec3_t  flee_from;
 	int     flee_until;
 } bot_sense[MAX_EDICTS_BOTS];
@@ -1091,6 +1092,21 @@ static qboolean bot_notices(edict_t *self, edict_t *other)
 		bot_fov = gi.cvar("bot_fov", "1", 0);
 	if (bot_fov->value <= 0 || bot_in_view(self, other))
 		return true;
+	// the edge of the eye: in sight unbroken "bot_periph_delay" (0.4 s)
+	// within "bot_periph" (75) degrees of the view. The bots' first man
+	// in sight for a second or more went unshot 40% of the time, his
+	// frames 29% outside their 50 degrees (10 Dec 2026)
+	if (BOTLIB_FireAB(self) && me >= 1 && me < MAX_EDICTS_BOTS && him >= 0 && him < MAX_EDICTS_BOTS &&
+		bot_sense[me].vis_last[him] == level.framenum &&
+		level.framenum - bot_sense[me].vis_since[him] >= gi.cvar("bot_periph_delay", "0.4", 0)->value * HZ) {
+		vec3_t d, ang;
+		VectorSubtract(other->s.origin, self->s.origin, d);
+		vectoangles(d, ang);
+		float pf = gi.cvar("bot_periph", "75", 0)->value;
+		if (fabsf(bot_angle180(ang[YAW] - self->client->v_angle[YAW])) <= pf &&
+			fabsf(bot_angle180(ang[PITCH] - self->client->v_angle[PITCH])) <= BOT_FOV_PITCH + 10)
+			return true;
+	}
 	if (Distance(self->s.origin, other->s.origin) < BOT_HEAR)
 		return true;
 	return me >= 0 && me < MAX_EDICTS_BOTS && bot_sense[me].hurt_by == him && level.framenum - bot_sense[me].hurt_at < BOT_HURT_KEEP * HZ;
@@ -1167,7 +1183,7 @@ static qboolean bot_takes_fight(edict_t *self, edict_t *other)
 		// to hit, he is shot as a player shoots what lines up ("bot_snapfire",
 		// degrees; 46% of the bots' sightings were passed up so, and him
 		// in the crosshair with them)
-		float snap = BOTLIB_FireAB(self) ? gi.cvar("bot_snapfire", "10", 0)->value : 0;
+		float snap = BOTLIB_FireAB(self) ? gi.cvar("bot_snapfire2", "20", 0)->value : gi.cvar("bot_snapfire", "10", 0)->value;
 		if (snap > 0 && Distance(self->s.origin, other->s.origin) < 1500) {
 			vec3_t d, ang;
 			VectorSubtract(other->s.origin, self->s.origin, d);
@@ -1215,6 +1231,15 @@ static qboolean bot_takes_fight(edict_t *self, edict_t *other)
 		if (!bot_flank)
 			bot_flank = gi.cvar("bot_flank", "0.3", 0);
 		float r = random();
+		// on him already ("bot_onhim", 25 degrees, over skill 7): the shot,
+		// not a flank or a pass - players take it
+		vec3_t od, oa;
+		VectorSubtract(other->s.origin, self->s.origin, od);
+		vectoangles(od, oa);
+		float onhim = gi.cvar("bot_onhim", "25", 0)->value;
+		if (BOTLIB_FireAB(self) && BOTLIB_SkillLevel(self) > 7 && fabsf(bot_angle180(oa[YAW] - self->client->v_angle[YAW])) < onhim &&
+			fabsf(bot_angle180(oa[PITCH] - self->client->v_angle[PITCH])) < onhim)
+			r = 0.5f;   // neither below (flank under 0.45, let be over 0.7)
 		if (r < bot_flank->value * (them > us ? 1.5f : 1) && dist > 400 && BOTLIB_PlanFlank(self, other)) {
 			what = "flank";
 			keep = 20;      // till the flank is done (it clears this)
@@ -1330,8 +1355,22 @@ qboolean BOTLIB_FindEnemy(edict_t *self)
 			float dz;
 			if (players[i]->health > 0 && players[i]->solid == SOLID_BBOX && bot_sees_part(self, eyes, players[i], &dz))
 			{
+				{
+					int him = players[i] - g_edicts;
+					if (me_num >= 1 && me_num < MAX_EDICTS_BOTS && him >= 0 && him < MAX_EDICTS_BOTS) {
+						if (bot_sense[me_num].vis_last[him] != level.framenum - 1)
+							bot_sense[me_num].vis_since[him] = level.framenum;
+						bot_sense[me_num].vis_last[him] = level.framenum;
+					}
+				}
 				// what a player would notice: in his view, heard, or the one
 				// who just hit him - and then whether he takes it on
+				if (getenv("DN_POS")) {   // LOS temporary
+					qboolean nt = bot_notices(self, players[i]);
+					qboolean tf = nt && bot_takes_fight(self, players[i]);
+					gi.dprintf("LOS %d c%d c%d %s dist %.0f\n", (int)level.framenum, me_num, (int)(players[i] - g_edicts),
+						!nt ? "nofov" : !tf ? "notfight" : "taken", Distance(self->s.origin, players[i]->s.origin));
+				}
 				if (bot_notices(self, players[i]) && bot_takes_fight(self, players[i])) {
 					weight += VISIBLE_WEIGHT + INFRONT_WEIGHT;
 					int him = players[i] - g_edicts;
