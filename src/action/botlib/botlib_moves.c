@@ -51,6 +51,8 @@ static struct {
 	int         tries;
 	float       yaw;            // ladder: the facing that touches it, once found
 	qboolean    found;
+	qboolean    via;            // a launched double jump: on the ledge, launch on
+	qboolean    launched;
 } mv_bot[MAX_CLIENTS + 1];
 
 static unsigned mv_hash(int from, int to)
@@ -314,6 +316,8 @@ qboolean BOTLIB_MoveActive(edict_t *ent)
 	mv_bot[me].phase = m->kind == BOT_MOVE_JUMP ? MV_APPROACH : m->kind == BOT_MOVE_LADDER_UP ? MV_CLIMB : MV_DESCEND;
 	mv_bot[me].started = level.framenum;
 	mv_bot[me].tries = 0;
+	mv_bot[me].via = false;
+	mv_bot[me].launched = false;
 
 	mv_bot[me].found = false;
 	return true;
@@ -388,17 +392,18 @@ static void mv_flight(edict_t *ent, const vec3_t landing, vec3_t wish)
 // given the arc instead - over the higher end by DJ_CLEAR, down on the
 // landing - when a trace along it finds nothing in the way.
 #define DJ_CLEAR    48
-static qboolean mv_dj_launch(edict_t *ent, const bot_move_t *m)
+
+// the arc from where it stands over the higher end by clear onto to:
+// velocity set, if a hull trace along it is clear
+static qboolean mv_arc(edict_t *ent, const vec3_t to, float clear)
 {
-	if (gi.cvar("bot_dj_launch", "1", 0)->value <= 0 || !ent->groundentity)
-		return false;
 	float g = sv_gravity ? sv_gravity->value : 800;
 	vec3_t from, d;
 	VectorCopy(ent->s.origin, from);
-	float top = max(from[2], m->b[2]) + DJ_CLEAR;
+	float top = max(from[2], to[2]) + clear;
 	float vz0 = sqrtf(2 * g * (top - from[2]));
-	float T = vz0 / g + sqrtf(2 * (top - m->b[2]) / g);
-	VectorSet(d, m->b[0] - from[0], m->b[1] - from[1], 0);
+	float T = vz0 / g + sqrtf(2 * (top - to[2]) / g);
+	VectorSet(d, to[0] - from[0], to[1] - from[1], 0);
 	float dxy = VectorNormalize(d);
 	float vh = dxy / T;
 	if (vh > 600)
@@ -413,15 +418,70 @@ static qboolean mv_dj_launch(edict_t *ent, const bot_move_t *m)
 			pos[2] += 2;        // onto the ledge, not into it
 		trace_t tr = gi.trace(prev, ent->mins, ent->maxs, pos, ent, MASK_PLAYERSOLID);
 		if (tr.startsolid || tr.fraction < 1)
-			return false;       // in the way: the players' way, then
+			return false;
 		VectorCopy(pos, prev);
 	}
 	VectorScale(d, vh, ent->velocity);
 	ent->velocity[2] = vz0;
 	ent->groundentity = NULL;
-	if (getenv("DN_POS"))    // MVEND temporary
-		gi.dprintf("DJLAUNCH %d c%d move %d vh %.0f vz %.0f\n", (int)level.framenum, (int)(ent - g_edicts), (int)(m - mv.moves), vh, vz0);
 	return true;
+}
+
+// the ledge a player's second jump comes off: the highest ground on the
+// way, clear of both ends, over the takeoff
+static qboolean mv_ledge(edict_t *ent, const vec3_t a, const vec3_t b, vec3_t ledge)
+{
+	float best = a[2] + 8;
+	qboolean found = false;
+	float len = sqrtf((b[0] - a[0]) * (b[0] - a[0]) + (b[1] - a[1]) * (b[1] - a[1]));
+	if (len < 64)
+		return false;
+	float hi = max(a[2], b[2]) + 140;
+	for (int k = 1; k < 16; k++) {
+		float f = k / 16.0f;
+		if (f * len < 32 || (1 - f) * len < 32)
+			continue;
+		vec3_t top = { a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f, hi }, bot = { top[0], top[1], a[2] - 40 };
+		trace_t tr = gi.trace(top, ent->mins, ent->maxs, bot, ent, MASK_PLAYERSOLID);
+		if (tr.startsolid || tr.allsolid || tr.fraction >= 1 || tr.plane.normal[2] < 0.7f)
+			continue;
+		if (tr.endpos[2] > best) {
+			best = tr.endpos[2];
+			VectorCopy(tr.endpos, ledge);
+			found = true;
+		}
+	}
+	return found;
+}
+
+/*
+ * A double jump of the players': the second jump comes off a ledge met
+ * while still rising, a timing the bots' steering seldom hits (4-29% made
+ * whatever was tried, 10 Dec 2026). Given bot_dj_launch, the takeoff is
+ * given an arc instead: straight onto the landing over the higher end
+ * (DJ_CLEAR, then higher), or failing that the player's own shape - onto
+ * the ledge on the way, and from it (mv_bot.via) onto the landing.
+ */
+static qboolean mv_dj_launch(edict_t *ent, const bot_move_t *m)
+{
+	int me = ent - g_edicts;
+	if (gi.cvar("bot_dj_launch", "1", 0)->value <= 0 || !ent->groundentity)
+		return false;
+	static const float clears[] = { DJ_CLEAR, 96, 140 };
+	const char *how = NULL;
+	for (int c = 0; c < 3 && !how; c++)
+		if (mv_arc(ent, m->b, clears[c]))
+			how = "arc";
+	vec3_t ledge;
+	if (!how && mv_ledge(ent, ent->s.origin, m->b, ledge) && (mv_arc(ent, ledge, 24) || mv_arc(ent, ledge, 64))) {
+		mv_bot[me].via = true;
+		how = "ledge";
+	}
+	if (how && getenv("DN_POS"))    // MVEND temporary
+		gi.dprintf("DJLAUNCH %d c%d move %d %s\n", (int)level.framenum, me, (int)(m - mv.moves), how);
+	if (how)
+		mv_bot[me].launched = true;
+	return how != NULL;
 }
 
 static qboolean mv_jump(edict_t *ent, int me, const bot_move_t *m, bot_input_t *bi, usercmd_t *ucmd)
@@ -455,6 +515,15 @@ static qboolean mv_jump(edict_t *ent, int me, const bot_move_t *m, bot_input_t *
 		mv_view(bi, ucmd, RAD2DEG(atan2f(ent->velocity[1], ent->velocity[0])), 0);
 		mv_keys(bi->viewangles[YAW], wish, ucmd);
 		return true;
+	}
+	if (mv_bot[me].phase == MV_FLIGHT && mv_bot[me].via) {
+		// down on the ledge of a launched double jump: the second jump
+		mv_bot[me].via = false;
+		if (mv_arc(ent, m->b, 24) || mv_arc(ent, m->b, DJ_CLEAR) || mv_arc(ent, m->b, 96)) {
+			ucmd->upmove = 0;
+			mv_view(bi, ucmd, mv_yaw_to(ent->s.origin, m->b), 0);
+			return true;
+		}
 	}
 	if (mv_bot[me].phase == MV_FLIGHT) {
 		mv_end(me);         // down again: done, made or not
@@ -637,7 +706,12 @@ qboolean BOTLIB_MoveJumpHold(edict_t *ent)
 	if (me < 1 || me > MAX_CLIENTS || !mv.count || mv_bot[me].move < 0 || mv_bot[me].move >= mv.count)
 		return false;
 	const bot_move_t *m = &mv.moves[mv_bot[me].move];
-	return m->kind == BOT_MOVE_JUMP && m->z2 > 0 && mv_bot[me].phase == MV_FLIGHT && ent->velocity[2] > -50;
+	// held for the ledge on the way only: held as it comes down on the
+	// landing, it hopped straight off again and bounced on past it (the
+	// most of the double jumps missed, 10 Dec 2026); a launched one has
+	// its arc and no ledge to meet
+	return m->kind == BOT_MOVE_JUMP && m->z2 > 0 && mv_bot[me].phase == MV_FLIGHT && ent->velocity[2] > -50 &&
+		!mv_bot[me].launched && ent->s.origin[2] < m->b[2] - 8;
 }
 
 qboolean BOTLIB_MoveBusy(edict_t *ent)

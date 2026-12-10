@@ -37,6 +37,9 @@ typedef struct {
 typedef struct {
 	int         n;
 	op_frame_t  *f;
+	float       diff;       // how hard: the share of the map's pieces easier than it (op_rate_all)
+	byte        dj, jumps;  // double jumps, jumps
+	byte        fast;       // longest run at DF_FAST or more, frames
 } op_run_t;
 
 static struct {
@@ -759,6 +762,102 @@ void BOTLIB_LookField(edict_t *self, bot_input_t *bi, usercmd_t *ucmd)
 	lf_bot[me].pitch = new_pitch;
 }
 
+/*
+ * Difficulty, for bots of a skill: each piece of the players' movement
+ * (openings and flows) is rated by what it asks of the body - double
+ * jumps (a second jump off a ledge while still rising: the climb rate
+ * up 150 or more in the air), jumps, and speed held: the longest stretch
+ * at DF_FAST u/s or more. The rating is the share of the map's pieces
+ * with a lower raw score, so 0 is plain running and 1 the map's hardest
+ * whatever the map. A bot takes up pieces rated at most
+ * bot_pathskill_base + skill * bot_pathskill_step (0.3 + 0.07 a point:
+ * the bot_skill 7 default leaves out the hardest fifth, 10 takes all);
+ * bot_pathskill 0 takes everything.
+ */
+#define DF_FAST     400
+
+static float op_raw(op_run_t *r)
+{
+	int dj = 0, jumps = 0, run = 0, best = 0;
+	for (int k = 1; k < r->n; k++) {
+		const op_frame_t *a = &r->f[k - 1], *b = &r->f[k];
+		float sp = sqrtf((float)(b->o[0] - a->o[0]) * (b->o[0] - a->o[0]) + (float)(b->o[1] - a->o[1]) * (b->o[1] - a->o[1])) * 10;
+		run = sp >= DF_FAST && sp < 1200 ? run + 1 : 0;
+		if (run > best)
+			best = run;
+		if ((a->flags & OPF_GROUND) && !(b->flags & OPF_GROUND) && b->o[2] > a->o[2])
+			jumps++;
+		if (k >= 2 && !(a->flags & OPF_GROUND) && !(b->flags & OPF_GROUND)) {
+			float rt = (a->o[2] - r->f[k - 2].o[2]) * 10, rk = (b->o[2] - a->o[2]) * 10;
+			if (rk - rt >= 150 && rt <= 180 && rt >= -100)
+				dj++;
+		}
+	}
+	r->dj = (byte)min(dj, 255);
+	r->jumps = (byte)min(jumps, 255);
+	r->fast = (byte)min(best, 255);
+	// a double jump weighs as much as two seconds flat out, a jump half a second
+	return dj * 2.0f + jumps * 0.5f + best / 10.0f;
+}
+
+static int op_cmp_float(const void *a, const void *b)
+{
+	float x = *(const float *)a, y = *(const float *)b;
+	return x < y ? -1 : x > y;
+}
+
+static void op_rate_all(void)
+{
+	if (op.count <= 0)
+		return;
+	float *raw = malloc(sizeof(float) * op.count), *sorted = malloc(sizeof(float) * op.count);
+	if (!raw || !sorted) {
+		free(raw);
+		free(sorted);
+		return;
+	}
+	int withdj = 0, fast2 = 0;
+	for (int i = 0; i < op.count; i++) {
+		raw[i] = sorted[i] = op_raw(&op.runs[i]);
+		withdj += op.runs[i].dj > 0;
+		fast2 += op.runs[i].fast >= 20;
+	}
+	qsort(sorted, op.count, sizeof(float), op_cmp_float);
+	for (int i = 0; i < op.count; i++) {
+		int lo = 0, hi = op.count;      // pieces scoring lower than it
+		while (lo < hi) {
+			int mid = (lo + hi) / 2;
+			if (sorted[mid] < raw[i])
+				lo = mid + 1;
+			else
+				hi = mid;
+		}
+		op.runs[i].diff = (float)lo / op.count;
+	}
+	int plain = 0;
+	while (plain < op.count && sorted[plain] <= 0)
+		plain++;
+	gi.dprintf("op_rate: %d pieces rated for %s: %d with a double jump, %d with 2 s or more at %d u/s, %d plain (rated 0)\n",
+		op.count, level.mapname, withdj, fast2, DF_FAST, plain);
+	free(raw);
+	free(sorted);
+}
+
+// may this bot take up the piece, at its skill
+static qboolean op_allowed(edict_t *self, int i)
+{
+	static cvar_t *on, *base, *step;
+	if (!on) {
+		on = gi.cvar("bot_pathskill", "1", 0);
+		base = gi.cvar("bot_pathskill_base", "0.3", 0);
+		step = gi.cvar("bot_pathskill_step", "0.07", 0);
+	}
+	if (on->value <= 0)
+		return true;
+	float skill = self->bot.skill.overall > 0 ? self->bot.skill.overall : bot_skill ? bot_skill->value : MAX_BOTSKILL;
+	return op.runs[i].diff <= base->value + skill * step->value;
+}
+
 static void OP_LoadAll(void)
 {
 	char dir[MAX_OSPATH];
@@ -771,6 +870,7 @@ static void OP_LoadAll(void)
 	op.nopen = op.count;
 	Q_snprintf(dir, sizeof(dir), "./%s/%s/nav", *game->string ? game->string : "action", botdir->string);
 	FL_Load(dir);
+	op_rate_all();
 	FG_Load(dir);
 	LF_Build();
 }
@@ -835,6 +935,8 @@ static void op_choose(edict_t *self, int me)
 			continue;
 		if (abs(op_taken_at[i] - t0) < 2 * HZ)
 			continue;       // a teammate on the same spot took this one
+		if (!op_allowed(self, i))
+			continue;       // too hard a one for its skill
 		cand[nc++] = i;
 	}
 	if (!nc)
@@ -842,6 +944,8 @@ static void op_choose(edict_t *self, int me)
 	int pick = cand[rand() % nc];
 	op_taken_at[pick] = t0;
 	op_bot[me].run = pick;
+	if (getenv("DN_OP"))    // DIFF temporary
+		gi.dprintf("DIFF %d c%d %.2f dj %d fast %d skill %.1f\n", (int)level.framenum, me, op.runs[pick].diff, op.runs[pick].dj, op.runs[pick].fast, self->bot.skill.overall);
 	op_bot[me].t0 = t0;
 	op_bot[me].lost = 0;
 }
@@ -958,6 +1062,8 @@ static qboolean fl_choose(edict_t *self, int me)
 				if (h < 0)
 					continue;
 				for (int i = op.cell_head[h]; i >= 0 && nc < 4096 && nn < 4096; i = op.next[i]) {
+					if (!op_allowed(self, i))
+						continue;       // too hard a one for its skill
 					const op_frame_t *f = op.runs[i].f;
 					const op_frame_t *fe = &f[op.runs[i].n - 1];
 					float ax = fabsf(f[0].o[0] - self->s.origin[0]), ay = fabsf(f[0].o[1] - self->s.origin[1]), az = fabsf(f[0].o[2] - self->s.origin[2]);
@@ -1107,6 +1213,8 @@ static qboolean fl_choose(edict_t *self, int me)
 		return false;
 	}
 	op_bot[me].run = pick;
+	if (getenv("DN_OP"))    // DIFF temporary
+		gi.dprintf("DIFF %d c%d %.2f dj %d fast %d skill %.1f\n", (int)level.framenum, me, op.runs[pick].diff, op.runs[pick].dj, op.runs[pick].fast, self->bot.skill.overall);
 	op_bot[me].t0 = level.framenum;
 	op_bot[me].lost = 0;
 	op_bot[me].approach = walk;
