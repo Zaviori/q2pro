@@ -191,6 +191,25 @@ qboolean BOTLIB_MoveTooHard(edict_t *ent, int from, int to)
 	return i >= 0 && mv.diff[i] > BOTLIB_PathSkillCap(ent);
 }
 
+// the planner's cost of the link from->to: the players' harder jumps
+// cheaper for the skilled (above 5, by up to "bot_hardjump" (0.5) of the
+// cost at 10 for the hardest), so they go the way the good players went
+float BOTLIB_MoveCostScale(edict_t *ent, int from, int to)
+{
+	static cvar_t *bias;
+	if (!mv.count || !mv.diff || !ent || !ent->is_bot)
+		return 1;
+	if (!bias)
+		bias = gi.cvar("bot_hardjump", "0.5", 0);
+	float k = bias->value * Q_clipf((BOTLIB_SkillLevel(ent) - 5) / 5, 0, 1);
+	if (k <= 0)
+		return 1;
+	int i = mv_find(from, to);
+	if (i < 0 || mv.moves[i].kind != BOT_MOVE_JUMP)
+		return 1;
+	return 1 - k * mv.diff[i];
+}
+
 static void mv_load(void)
 {
 	char path[MAX_OSPATH], line[512];

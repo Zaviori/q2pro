@@ -2052,7 +2052,7 @@ qboolean BOTLIB_DijkstraPath(edict_t* ent, int from, int to, qboolean path_rando
 				{
 					lowest_cost = nodeweight[newNode];
 					lowest_node = newNode;
-					weight = nodeweight[atNode] + nodes[atNode].links[i].cost;
+					weight = nodeweight[atNode] + nodes[atNode].links[i].cost * BOTLIB_MoveCostScale(ent, atNode, newNode);
 				}
 			}
 		}
@@ -2100,7 +2100,7 @@ qboolean BOTLIB_DijkstraPath(edict_t* ent, int from, int to, qboolean path_rando
 				newNode = nodes[atNode].links[i].targetNode; // Get the next linked node
 
 				// Get the weight of the node we're visiting + the cost to the new node
-				weight = nodeweight[atNode] + nodes[atNode].links[i].cost;
+				weight = nodeweight[atNode] + nodes[atNode].links[i].cost * BOTLIB_MoveCostScale(ent, atNode, newNode);
 
 				if (nodeused[newNode] == false) // If the node has not been visited (CLOSED LIST)
 				{

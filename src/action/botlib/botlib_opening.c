@@ -1017,6 +1017,36 @@ static int op_by_weapon(edict_t *self, int *list, float *dist, int n)
 	return m;
 }
 
+// The skilled go the hard way: above skill 5, with a chance rising to
+// "bot_hardbias" (0.7) at 10, keep only the harder half of the pieces that
+// fit (by their rating) - the cap lets a skilled bot take the hard jumps,
+// this makes it want them
+static int op_by_skill(edict_t *self, int *list, float *dist, int n)
+{
+	static cvar_t *bias;
+	if (!bias)
+		bias = gi.cvar("bot_hardbias", "0.7", 0);
+	float p = bias->value * Q_clipf((BOTLIB_SkillLevel(self) - 5) / 5, 0, 1);
+	if (n < 2 || p <= 0 || random() >= p)
+		return n;
+	float lo = 1e9f, hi = -1e9f;
+	for (int c = 0; c < n; c++) {
+		lo = min(lo, op.runs[list[c]].diff);
+		hi = max(hi, op.runs[list[c]].diff);
+	}
+	if (hi - lo < 0.05f)
+		return n;
+	float mid = (lo + hi) / 2;
+	int m = 0;
+	for (int c = 0; c < n; c++)
+		if (op.runs[list[c]].diff >= mid) {
+			if (dist)
+				dist[m] = dist[c];
+			list[m++] = list[c];
+		}
+	return m;
+}
+
 static void OP_LoadAll(void)
 {
 	char dir[MAX_OSPATH];
@@ -1101,6 +1131,7 @@ static void op_choose(edict_t *self, int me)
 	if (!nc)
 		return;
 	nc = op_by_weapon(self, cand, NULL, nc);
+	nc = op_by_skill(self, cand, NULL, nc);
 	int pick = cand[rand() % nc];
 	op_taken_at[pick] = t0;
 	op_bot[me].run = pick;
@@ -1261,6 +1292,8 @@ static qboolean fl_choose(edict_t *self, int me)
 			}
 	nc = op_by_weapon(self, cand, NULL, nc);
 	nn = op_by_weapon(self, near, near_d, nn);
+	nc = op_by_skill(self, cand, NULL, nc);
+	nn = op_by_skill(self, near, near_d, nn);
 	int pick = -1;
 	qboolean walk = false;
 	static cvar_t *bot_hunt;

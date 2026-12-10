@@ -18,8 +18,15 @@ void seed_random_number_generator(void) {
     srand((unsigned int)time(NULL));
 }
 #else
+// once: reseeding from the clock on every call (BOTLIB_SkillMultiplier is
+// called for each bot in turn) gave bots handled in one go the same rand()
+// sequence - !botskill handed them all the same weapon
 void seed_random_number_generator(void) {
+    static qboolean seeded;
     struct timeval tv;
+    if (seeded)
+        return;
+    seeded = true;
     gettimeofday(&tv, NULL);
     srand(tv.tv_usec * tv.tv_sec);
 }

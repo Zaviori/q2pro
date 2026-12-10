@@ -1299,8 +1299,9 @@ static void Cmd_BotSkillChat(edict_t *ent, const char *arg)
 			// bot when it joins) with it
 			e->bot.skill.aim = e->bot.skill.reaction = (v - 5) / 5;
 			e->yaw_speed = 1000 * BOTLIB_SkillMultiplier(e->bot.skill.aim, true);
-			if (e->bot.bot_type == BOT_TYPE_BOTLIB)
-				BOTLIB_ChooseLoadout(e);    // the weapon for the skill, from its next spawn
+			// the weapon for the skill, from its next spawn (not by bot_type:
+			// BOTLIB_Init's memset clears it after the first spawn)
+			BOTLIB_ChooseLoadout(e);
 		}
 	}
 	gi.bprintf(PRINT_HIGH, "%s set the bot skill to %g\n", ent->client->pers.netname, v);
