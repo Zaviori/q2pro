@@ -967,7 +967,7 @@ void BOTLIB_BotInputToUserCommand(edict_t* ent, bot_input_t* bi, usercmd_t* ucmd
 	// round in one frame, players seldom turn more than 30 degrees in a
 	// tenth of a second (0.1% of their frames turn 90 or more)
 	{
-		static float sent_yaw[MAX_CLIENTS + 1];
+		static float sent_yaw[MAX_CLIENTS + 1], last_turn[MAX_CLIENTS + 1];
 		static int sent_at[MAX_CLIENTS + 1];
 		int me = ent - g_edicts;
 		if (getenv("DN_TURN") && me >= 1 && me <= MAX_CLIENTS && sent_at[me] == level.framenum) {     // TURN temporary
@@ -983,6 +983,7 @@ void BOTLIB_BotInputToUserCommand(edict_t* ent, bot_input_t* bi, usercmd_t* ucmd
 			if (sent_at[me] == level.framenum) {      // turned last frame: from there
 				float want = bi->viewangles[YAW];
 				float d = anglemod(want - sent_yaw[me] + 180) - 180, ad = fabsf(d);
+				float turn = d;
 				if (ad > 25) {
 					// eased: what is asked beyond 25 degrees 0.3 taken,
 					// 50 at the most - the bots snapped round 4-20 times as
@@ -991,7 +992,23 @@ void BOTLIB_BotInputToUserCommand(edict_t* ent, bot_input_t* bi, usercmd_t* ucmd
 					float lim = 25 + (ad - 25) * 0.3f;
 					if (lim > 50)
 						lim = 50;
-					float yaw = anglemod(sent_yaw[me] + (d > 0 ? lim : -lim));
+					turn = d > 0 ? lim : -lim;
+				}
+				// and a turn gets going (and stops) over a few frames, as a
+				// hand's does: the rate changes "bot_turnaccel" degrees a frame
+				// at most. The bot library's aim went from still to its full
+				// speed at once - fights jerked (the turn rate changing 20+
+				// degrees a frame in 12% of fight frames, players 7.5%)
+				float acc = gi.cvar("bot_turnaccel", "18", 0)->value;
+				if (acc > 0) {
+					float lo = last_turn[me] - acc, hi = last_turn[me] + acc;
+					turn = turn < lo ? lo : turn > hi ? hi : turn;
+					// never on past what was asked, nor on the wrong way
+					if ((d >= 0 && turn > d) || (d < 0 && turn < d) || turn * d < 0)
+						turn = d;
+				}
+				if (turn != d) {
+					float yaw = anglemod(sent_yaw[me] + turn);
 					// the keys turned back by as much: the same push in the world
 					vec3_t a0 = { 0, want, 0 }, a1 = { 0, yaw, 0 }, f0, r0, f1, r1, wish;
 					AngleVectors(a0, f0, r0, NULL);
@@ -1009,7 +1026,9 @@ void BOTLIB_BotInputToUserCommand(edict_t* ent, bot_input_t* bi, usercmd_t* ucmd
 					bi->viewangles[YAW] = yaw;
 					ucmd->angles[YAW] = ANGLE2SHORT(yaw);
 				}
-			}
+				last_turn[me] = turn;
+			} else
+				last_turn[me] = 0;
 			sent_yaw[me] = bi->viewangles[YAW];
 			sent_at[me] = level.framenum + 1;
 		}
