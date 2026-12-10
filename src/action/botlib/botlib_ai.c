@@ -962,20 +962,22 @@ void BOTLIB_BotInputToUserCommand(edict_t* ent, bot_input_t* bi, usercmd_t* ucmd
 			if (fabsf(d) > 90)
 				gi.dprintf("TURN %d c%d %.0f opening %d move %d see %d fightpiece %d\n", (int)level.framenum, me, d, opening, special_move, ent->bot.see_enemies, BOTLIB_FightActive(ent));
 		}
-		if (getenv("DN_TURN") && me >= 1 && me <= MAX_CLIENTS && gi.cvar("bot_turnlimit", "0", 0)->value <= 0) {
+		if (getenv("DN_TURN") && me >= 1 && me <= MAX_CLIENTS && gi.cvar("bot_turnlimit", "1", 0)->value <= 0) {
 			sent_yaw[me] = bi->viewangles[YAW];
 			sent_at[me] = level.framenum + 1;
 		}
-		if (me >= 1 && me <= MAX_CLIENTS && gi.cvar("bot_turnlimit", "0", 0)->value > 0) {
+		if (me >= 1 && me <= MAX_CLIENTS && gi.cvar("bot_turnlimit", "1", 0)->value > 0) {
 			if (sent_at[me] == level.framenum) {      // turned last frame: from there
 				float want = bi->viewangles[YAW];
 				float d = anglemod(want - sent_yaw[me] + 180) - 180, ad = fabsf(d);
-				if (ad > 10) {
-					// eased: what is asked beyond 10 degrees half taken,
-					// 35 at the most (players: 30 or more in 1% of frames)
-					float lim = 10 + (ad - 10) * 0.5f;
-					if (lim > 35)
-						lim = 35;
+				if (ad > 25) {
+					// eased: what is asked beyond 25 degrees 0.3 taken,
+					// 50 at the most - the bots snapped round 4-20 times as
+					// often as players (45+ degrees in 5-10% of frames, players
+					// 1.4%), which read as jerky
+					float lim = 25 + (ad - 25) * 0.3f;
+					if (lim > 50)
+						lim = 50;
 					float yaw = anglemod(sent_yaw[me] + (d > 0 ? lim : -lim));
 					// the keys turned back by as much: the same push in the world
 					vec3_t a0 = { 0, want, 0 }, a1 = { 0, yaw, 0 }, f0, r0, f1, r1, wish;

@@ -1496,6 +1496,8 @@ float BOTLIB_BestPush(const vec3_t v, const vec3_t vd, qboolean ground, vec3_t w
 #define TRACK_OFF_XY    24      // this far beside him: back on
 #define TRACK_OFF_Z     6       // in his jump, this far above or below
 
+#define TRACK_CORR_MAX  150     // u/s at most of pull back onto his track
+
 static void op_track(edict_t *self, const op_run_t *r, int t, int k, const vec3_t pt, const vec3_t pk)
 {
 	static cvar_t *bot_track;
@@ -1516,18 +1518,48 @@ static void op_track(edict_t *self, const op_run_t *r, int t, int k, const vec3_
 	qboolean land = !he_air && !self->groundentity && (always || jump || off_z < -TRACK_OFF_Z);
 	if (!fix_xy && !fix_z && !land)
 		return;
+	// "bot_track_smooth": the velocity changes a frame at most as much as
+	// his did (and as the player movement can: 300 u/s a frame on the
+	// ground, less in the air), and the pull back onto his track is capped
+	// - set outright, the bots warped and jerked (2.75% of frames changed
+	// speed by over 300 u/s, players' 1.3%; 4.4% of frames in a piece)
+	qboolean smooth = gi.cvar("bot_track_smooth", "1", 0)->value > 0;
 	if (land) {
 		float vz = (pk[2] - self->s.origin[2]) * 10 + g * 0.05f;
+		if (smooth && vz < self->velocity[2] - 300)
+			vz = self->velocity[2] - 300;
 		if (vz < self->velocity[2])
 			self->velocity[2] = vz;
 	}
 	if (fix_xy) {
 		// his velocity, and of the way back to him "bot_track_gain"/10 a frame
 		float gain = gi.cvar("bot_track_gain", "5", 0)->value;
-		vec3_t v = { (pk[0] - pt[0]) * 10 + (pt[0] - self->s.origin[0]) * gain, (pk[1] - pt[1]) * 10 + (pt[1] - self->s.origin[1]) * gain, 0 };
+		vec3_t c = { (pt[0] - self->s.origin[0]) * gain, (pt[1] - self->s.origin[1]) * gain, 0 };
+		if (smooth) {
+			float cl = VectorLength(c);
+			if (cl > TRACK_CORR_MAX)
+				VectorScale(c, TRACK_CORR_MAX / cl, c);
+		}
+		vec3_t v = { (pk[0] - pt[0]) * 10 + c[0], (pk[1] - pt[1]) * 10 + c[1], 0 };
 		float l = VectorLength(v);
 		if (l > 1000)
 			VectorScale(v, 1000 / l, v);
+		if (smooth) {
+			// his own change of velocity into this frame
+			float rd = 0;
+			if (t > 0) {
+				vec3_t pp;
+				op_origin(&r->f[t - 1], pp);
+				float ax = (pk[0] - pt[0]) - (pt[0] - pp[0]), ay = (pk[1] - pt[1]) - (pt[1] - pp[1]);
+				rd = sqrtf(ax * ax + ay * ay) * 10;
+			}
+			float lim = max(rd + 60, self->groundentity ? 300 : 80);
+			float dx = v[0] - self->velocity[0], dy = v[1] - self->velocity[1], dl = sqrtf(dx * dx + dy * dy);
+			if (dl > lim) {
+				v[0] = self->velocity[0] + dx * lim / dl;
+				v[1] = self->velocity[1] + dy * lim / dl;
+			}
+		}
 		self->velocity[0] = v[0];
 		self->velocity[1] = v[1];
 	}
