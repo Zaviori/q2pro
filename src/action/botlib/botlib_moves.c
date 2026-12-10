@@ -57,6 +57,7 @@ static struct {
 	qboolean    found;
 	qboolean    via;            // a launched double jump: on the ledge, launch on
 	qboolean    launched;
+	int         air;            // frames in the air before its own jump
 } mv_bot[MAX_CLIENTS + 1];
 
 static unsigned mv_hash(int from, int to)
@@ -410,6 +411,7 @@ qboolean BOTLIB_MoveActive(edict_t *ent)
 	mv_bot[me].tries = 0;
 	mv_bot[me].via = false;
 	mv_bot[me].launched = false;
+	mv_bot[me].air = 0;
 
 	mv_bot[me].found = false;
 	return true;
@@ -500,9 +502,16 @@ static qboolean mv_arc(edict_t *ent, const vec3_t to, float clear)
 	VectorNormalize(d);
 	VectorMA(to, ARC_PAST, d, past);
 	past[2] = to[2] + ARC_OVER;
-	return mv_arc_to(ent, past, clear) || mv_arc_to(ent, to, clear);
+	// only onto floor at the landing's height: the landing on a box's edge
+	// had none past it, and the arc carried the bots over and off the far
+	// side (most of the failed jumps, 10 Dec 2026)
+	vec3_t below = { past[0], past[1], to[2] - 12 };
+	trace_t tr = gi.trace(past, ent->mins, ent->maxs, below, ent, MASK_PLAYERSOLID);
+	qboolean floor = !tr.startsolid && tr.fraction < 1 && tr.plane.normal[2] >= 0.7f;
+	return (floor && mv_arc_to(ent, past, clear)) || mv_arc_to(ent, to, clear);
 }
 
+static char mv_arc_why[64];   // ARC temporary
 static qboolean mv_arc_to(edict_t *ent, const vec3_t to, float clear)
 {
 	float g = sv_gravity ? sv_gravity->value : 800;
@@ -514,8 +523,10 @@ static qboolean mv_arc_to(edict_t *ent, const vec3_t to, float clear)
 	VectorSet(d, to[0] - from[0], to[1] - from[1], 0);
 	float dxy = VectorNormalize(d);
 	float vh = dxy / T;
-	if (vh > 600)
+	if (vh > 600) {
+		Q_snprintf(mv_arc_why, sizeof(mv_arc_why), "fast%.0f", vh);
 		return false;
+	}
 	vec3_t prev, pos;
 	VectorCopy(from, prev);
 	for (int k = 1; k <= 12; k++) {
@@ -525,13 +536,17 @@ static qboolean mv_arc_to(edict_t *ent, const vec3_t to, float clear)
 		if (k == 12)
 			pos[2] += 2;        // onto the ledge, not into it
 		trace_t tr = gi.trace(prev, ent->mins, ent->maxs, pos, ent, MASK_PLAYERSOLID);
-		if (tr.startsolid || tr.fraction < 1)
+		if (tr.startsolid || tr.fraction < 1) {
+			Q_snprintf(mv_arc_why, sizeof(mv_arc_why), "%s%d/z%.0f/n%.1f%s", tr.startsolid ? "solid" : "hit", k, tr.endpos[2] - from[2], tr.plane.normal[2], tr.ent && tr.ent->client ? "/player" : "");
 			return false;
+		}
 		VectorCopy(pos, prev);
 	}
 	VectorScale(d, vh, ent->velocity);
 	ent->velocity[2] = vz0;
 	ent->groundentity = NULL;
+	if (getenv("DN_POS"))   // ARC temporary
+		gi.dprintf("ARC %d c%d from %.0f %.0f %.0f to %.0f %.0f %.0f clear %.0f T %.2f vh %.0f vz %.0f\n", (int)level.framenum, (int)(ent - g_edicts), from[0], from[1], from[2], to[0], to[1], to[2], clear, T, vh, vz0);
 	return true;
 }
 
@@ -585,6 +600,8 @@ static qboolean mv_dj_launch(edict_t *ent, const bot_move_t *m)
 		mv_bot[me].via = true;
 		how = "ledge";
 	}
+	if (!how && getenv("DN_POS") && mv_bot[me].tries >= 1)    // ARC temporary
+		gi.dprintf("DJFAIL %d c%d move %d %s\n", (int)level.framenum, me, (int)(m - mv.moves), mv_arc_why);
 	if (how && getenv("DN_POS"))    // MVEND temporary
 		gi.dprintf("DJLAUNCH %d c%d move %d %s\n", (int)level.framenum, me, (int)(m - mv.moves), how);
 	if (how)
@@ -605,7 +622,15 @@ static qboolean mv_jump(edict_t *ent, int me, const bot_move_t *m, bot_input_t *
 	qboolean down_jump = m->b[2] < m->a[2] - 8;
 	if (!ent->groundentity && mv_bot[me].phase != MV_FLIGHT && !(down_jump && along > 0)) {
 		// in the air but not from our jump (came hopping, stepped off a
-		// stair, was hit): down first, then the run at it
+		// stair, was hit): down first, then the run at it - but not for
+		// long: bots wedged on an edge or a ladder over the takeoff, never
+		// down, pushed at it the whole 6 s, then took it up again
+		if (++mv_bot[me].air > HZ) {
+			mv_drop(me);
+			ent->bot.state = BOT_MOVE_STATE_NAV;    // a fresh path, from where it is
+			ent->bot.goal_node = INVALID;
+			return false;
+		}
 		vec3_t to;
 		VectorSubtract(m->a, ent->s.origin, to);
 		to[2] = 0;
@@ -615,16 +640,50 @@ static qboolean mv_jump(edict_t *ent, int me, const bot_move_t *m, bot_input_t *
 		mv_keys(bi->viewangles[YAW], to, ucmd);
 		return true;
 	}
+	if (ent->groundentity)
+		mv_bot[me].air = 0;
 	if (!ent->groundentity) {
 		// in the air: strafe toward the landing, gaining speed
 		if (mv_bot[me].phase == MV_APPROACH || mv_bot[me].phase == MV_BACKUP_RUN)
 			mv_bot[me].phase = MV_FLIGHT;       // went off the edge: make what we can of it
 		mv_view(bi, ucmd, RAD2DEG(atan2f(ent->velocity[1], ent->velocity[0])), 0);
+		// coming down over the landing: the landing's speed already - at
+		// the arc's 400-500 u/s the bots bounced off its edge, back up and
+		// over the far side, never touching down (10 Dec 2026)
+		if (ent->velocity[2] < 0 && mv_dist_xy(ent->s.origin, m->b) < 48 &&
+			ent->s.origin[2] > m->b[2] - 4 && ent->s.origin[2] < m->b[2] + 32) {
+			float sp = sqrtf(ent->velocity[0] * ent->velocity[0] + ent->velocity[1] * ent->velocity[1]);
+			float cap = gi.cvar("bot_dj_landspeed", "160", 0)->value;
+			if (cap > 0 && sp > cap) {
+				ent->velocity[0] *= cap / sp;
+				ent->velocity[1] *= cap / sp;
+			}
+			ucmd->forwardmove = ucmd->sidemove = 0;
+			return true;
+		}
 		if (mv_bot[me].launched) {
 			// a launched arc lands where it was aimed: no strafing on it
 			// (the keys pushed it past the roof it was put on)
 			ucmd->forwardmove = ucmd->sidemove = 0;
 			return true;
+		}
+		// high enough to make the landing: no faster than comes down on it.
+		// Strafing at it all the way, the bots flew past the boxes they
+		// jumped onto and off the far side (48 of 81 failed jumps; 9 short)
+		if (gi.cvar("bot_jumpbrake", "1", 0)->value > 0) {
+			float g = sv_gravity->value, vz = ent->velocity[2], hz = ent->s.origin[2] - (m->b[2] + 2);
+			if (hz + (vz > 0 ? vz * vz / (2 * g) : 0) >= 0) {
+				float T = (vz + sqrtf(max(vz * vz + 2 * g * hz, 0.0f))) / g;
+				vec3_t to = { m->b[0] - ent->s.origin[0], m->b[1] - ent->s.origin[1], 0 };
+				float sp = sqrtf(ent->velocity[0] * ent->velocity[0] + ent->velocity[1] * ent->velocity[1]);
+				float need = VectorLength(to) / max(T, 0.05f);
+				if (sp > need && DotProduct(to, ent->velocity) > 0) {
+					ent->velocity[0] *= need / sp;
+					ent->velocity[1] *= need / sp;
+					ucmd->forwardmove = ucmd->sidemove = 0;
+					return true;
+				}
+			}
 		}
 		mv_flight(ent, m->b, wish);
 		mv_keys(bi->viewangles[YAW], wish, ucmd);
@@ -640,8 +699,8 @@ static qboolean mv_jump(edict_t *ent, int me, const bot_move_t *m, bot_input_t *
 		}
 	}
 	if (mv_bot[me].phase == MV_FLIGHT) {
-		if (mv_bot[me].launched) {
-			// down from a launch: a player lands and stops on the roof;
+		if (mv_bot[me].launched || (mv_dist_xy(ent->s.origin, m->b) < 96 && ent->s.origin[2] > m->b[2] - 8)) {
+			// down from a launch (or any jump, on its landing): a player lands and stops on the roof;
 			// at the launch's speed the bots ran on off the far side
 			float sp = sqrtf(ent->velocity[0] * ent->velocity[0] + ent->velocity[1] * ent->velocity[1]);
 			float cap = gi.cvar("bot_dj_landspeed", "160", 0)->value;
@@ -667,7 +726,10 @@ static qboolean mv_jump(edict_t *ent, int me, const bot_move_t *m, bot_input_t *
 		ucmd->upmove = 0;
 		mv_bot[me].phase = MV_FLIGHT;
 		mv_view(bi, ucmd, mv_yaw_to(ent->s.origin, m->b), 0);
-		mv_keys(bi->viewangles[YAW], d, ucmd);
+		// no keys on the launch: the air acceleration added a fifth to the
+		// arc's speed (143 u/s aimed, 172 flown) and carried the bots past
+		// the landing and off the far side of the boxes
+		ucmd->forwardmove = ucmd->sidemove = 0;
 		return true;
 	}
 
@@ -686,7 +748,10 @@ static qboolean mv_jump(edict_t *ent, int me, const bot_move_t *m, bot_input_t *
 			ucmd->upmove = launched ? 0 : SPEED_RUN;
 			mv_bot[me].phase = MV_FLIGHT;
 			mv_view(bi, ucmd, mv_yaw_to(m->a, m->b), 0);
-			mv_keys(bi->viewangles[YAW], d, ucmd);
+			if (launched)
+				ucmd->forwardmove = ucmd->sidemove = 0;     // (as above)
+			else
+				mv_keys(bi->viewangles[YAW], d, ucmd);
 			return true;
 		}
 		if (++mv_bot[me].tries > MV_TRIES) {

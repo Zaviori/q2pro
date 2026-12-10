@@ -82,6 +82,8 @@ static struct {
 	edict_t *plan_enemy;
 	vec3_t  plan_look;      // his place when the plan was made: the last piece looks there
 	int     plan_until;
+	int     hp, hurt_at;      // its health last frame, and when it last went down
+	int     seen_at;        // when it first played on with an enemy in sight (0: none)
 } op_bot[MAX_CLIENTS + 1];
 static void op_shift(edict_t *self, int me, int t, vec3_t out);
 
@@ -1077,6 +1079,49 @@ static int op_time(int t0)
 
 static void pl_end(edict_t *self, int me, const char *why);
 
+// An enemy in sight: does the bot play its piece on? A player finishes
+// the jump he is in, or about to take (and does not stop in the air), and a
+// good one finishes his move unless the man is on him: close
+// ("bot_keepnear", 384), aiming at him, or hurting him. Above skill 5 the
+// bot plays on through a sighting like that, for up to "bot_keepmax" (1.5 s)
+// at 10 (none at 5); below, it lets go at once, as before. The bots let go
+// of 40% of their pieces on a sighting, most a quarter of the way in
+static qboolean op_play_on(edict_t *self, int me, const op_run_t *r, int t)
+{
+	if (self->health < op_bot[me].hp)
+		op_bot[me].hurt_at = level.framenum;
+	op_bot[me].hp = self->health;
+	if (!self->bot.see_enemies) {
+		op_bot[me].seen_at = 0;
+		return true;
+	}
+	if (!op_bot[me].seen_at)
+		op_bot[me].seen_at = level.framenum;
+	if (!self->groundentity)
+		return true;            // in the air: the jump is finished
+	for (int j = max(t, 0); j <= t + 3 && j < r->n; j++)
+		if (!(r->f[j].flags & OPF_GROUND))
+			return true;        // his jump is a moment off: taken
+	float k = Q_clipf((BOTLIB_SkillLevel(self) - 5) / 5, 0, 1);
+	if (k <= 0 || level.framenum - op_bot[me].seen_at > k * gi.cvar("bot_keepmax", "1.5", 0)->value * HZ)
+		return false;
+	if (level.framenum - op_bot[me].hurt_at < HZ)
+		return false;           // hit: fight
+	edict_t *e = self->enemy;
+	if (!e || !e->inuse || !e->client)
+		return false;
+	vec3_t d;
+	VectorSubtract(self->s.origin, e->s.origin, d);
+	float dist = VectorNormalize(d);
+	if (dist < gi.cvar("bot_keepnear", "384", 0)->value)
+		return false;           // on him
+	vec3_t fwd;
+	AngleVectors(e->client->v_angle, fwd, NULL, NULL);
+	if (DotProduct(fwd, d) > 0.97f)
+		return false;           // aimed at him (within 14 degrees)
+	return true;
+}
+
 static void op_let_go(edict_t *self, int me, const char *why)
 {
 	if (getenv("DN_OP"))    // OP temporary
@@ -1668,8 +1713,9 @@ static qboolean op_active(edict_t *self, int me)
 		// walking to the piece's start: there, it begins; held up, given up
 		vec3_t a0;
 		op_origin(&r->f[0], a0);
-		if (self->bot.see_enemies || level.framenum > op_bot[me].approach_until) {
-			op_let_go(self, me, self->bot.see_enemies ? "enemy" : "approach");
+		qboolean on = op_play_on(self, me, r, -100);
+		if (!on || level.framenum > op_bot[me].approach_until) {
+			op_let_go(self, me, !on ? "enemy" : "approach");
 			return false;
 		}
 		if (fabsf(a0[0] - self->s.origin[0]) <= FL_START_XY / 2 && fabsf(a0[1] - self->s.origin[1]) <= FL_START_XY / 2) {
@@ -1713,7 +1759,7 @@ static qboolean op_active(edict_t *self, int me)
 	// off the walkways players hold (spawned upstairs, 76% of players were
 	// still up 2 s on, the bots 45%)
 	qboolean keep = op_bot[me].run < op.nopen && gi.cvar("bot_openkeep", "0", 0)->value > 0;
-	if (t < 0 || t + 1 >= r->n || (self->bot.see_enemies && !keep)) {
+	if (t < 0 || t + 1 >= r->n || (!keep && !op_play_on(self, me, r, t))) {
 		op_let_go(self, me, t + 1 >= r->n ? "end" : "enemy");
 		return false;
 	}
@@ -1919,7 +1965,11 @@ static void op_track(edict_t *self, const op_run_t *r, int t, int k, const vec3_
 			if (T < 0.1f)
 				T = 0.1f;
 			(void)T;
-			float vz = Q_clipf(vz0, 150, 420);     // a jump's 270, a little more for his harder ones
+			// enough to clear his landing by the margin below: a climb, where
+			// his landing is his apex, never cleared it (68 of 99 refusals);
+			// up to 480 for the double jumps' 130-up (420 fell short)
+			float need = pl[2] + 6 + 4 - self->s.origin[2];
+			float vz = Q_clipf(sqrtf(2 * g * max(up, need)), 150, 480);
 			// the flight that vz gives, onto a little over his landing (the
 			// physics runs a few units under an exact arc): if it does not
 			// get up there, or hits anything on the way, or there is no
@@ -1927,6 +1977,7 @@ static void op_track(edict_t *self, const op_run_t *r, int t, int k, const vec3_
 			// bots went off roofs on short, clipped arcs (10 Dec 2026)
 			float top = self->s.origin[2] + vz * vz / (2 * g), land_z = pl[2] + 6;
 			qboolean ok = top >= land_z;
+			const char *why = ok ? NULL : "low";
 			float T2 = ok ? vz / g + sqrtf(2 * (top - land_z) / g) : 0;
 			vec3_t lv = { 0, 0, vz };
 			float hl = 0;
@@ -1935,6 +1986,8 @@ static void op_track(edict_t *self, const op_run_t *r, int t, int k, const vec3_
 				lv[1] = (pl[1] - self->s.origin[1]) / T2;
 				hl = sqrtf(lv[0] * lv[0] + lv[1] * lv[1]);
 				ok = hl <= 1000;
+				if (!ok)
+					why = "fast";
 			}
 			if (ok) {
 				vec3_t prev, pos;
@@ -1945,19 +1998,23 @@ static void op_track(edict_t *self, const op_run_t *r, int t, int k, const vec3_
 					pos[1] = self->s.origin[1] + lv[1] * tt;
 					pos[2] = self->s.origin[2] + vz * tt - 0.5f * g * tt * tt + (j == 10 ? 2 : 0);
 					trace_t tr = gi.trace(prev, self->mins, self->maxs, pos, self, MASK_PLAYERSOLID);
-					if (tr.startsolid || tr.fraction < 1)
+					if (tr.startsolid || tr.fraction < 1) {
 						ok = false;
+						why = tr.startsolid ? va("solid%d", j) : va("hit%d", j);
+					}
 					VectorCopy(pos, prev);
 				}
 				if (ok) {
 					vec3_t below = { pos[0], pos[1], pos[2] - 32 };
 					trace_t tr = gi.trace(pos, self->mins, self->maxs, below, self, MASK_PLAYERSOLID);
 					ok = !tr.startsolid && tr.fraction < 1 && tr.plane.normal[2] >= 0.7f;
+					if (!ok)
+						why = "nofloor";
 				}
 			}
 			if (!ok) {
 				if (getenv("DN_OP"))    // OP temporary
-					gi.dprintf("NOLAUNCH %d c%d\n", (int)level.framenum, (int)(self - g_edicts));
+					gi.dprintf("NOLAUNCH %d c%d %s up %.0f vz %.0f dz %.0f dxy %.0f\n", (int)level.framenum, (int)(self - g_edicts), why ? why : "?", up, vz0, pl[2] - self->s.origin[2], sqrtf((pl[0] - self->s.origin[0]) * (pl[0] - self->s.origin[0]) + (pl[1] - self->s.origin[1]) * (pl[1] - self->s.origin[1])));
 				op_let_go(self, (int)(self - g_edicts), "nolaunch");
 				return;
 			}

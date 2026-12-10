@@ -621,6 +621,8 @@ void BOTLIB_BotInputToUserCommand(edict_t* ent, bot_input_t* bi, usercmd_t* ucmd
 	// or a player's whole round opening played back (botlib_opening.c)
 	qboolean opening = BOTLIB_OpeningActive(ent);
 	qboolean special_move = !opening && BOTLIB_MoveActive(ent);
+	if (getenv("DN_POS") && BOTLIB_MoveBusy(ent))    // MVF temporary
+		gi.dprintf("MVF %d c%d opening %d special %d gnd %d vz %.0f up %d\n", (int)level.framenum, (int)(ent - g_edicts), opening, special_move, ent->groundentity != NULL, ent->velocity[2], ucmd->upmove);
 	if (opening || special_move)
 		bi->actionflags &= ~(ACTION_JUMP | ACTION_JUMPPAD | ACTION_BOXJUMP | ACTION_MOVEUP | ACTION_MOVEDOWN | ACTION_CROUCH | ACTION_HOLDJUMP);
 
