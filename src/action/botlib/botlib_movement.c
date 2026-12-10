@@ -4947,6 +4947,10 @@ void BOTLIB_Look(edict_t* self, usercmd_t* ucmd)
 				else
 					VectorSubtract(self->enemy->s.origin, self->s.origin, self->bot.bi.look_at); // Aim at standing enemy
 			}
+			// the part of him in sight (bot_sees_part): his head over a crate,
+			// his legs round a corner; his middle otherwise
+			if (self->enemy->maxs[2] != CROUCHING_MAXS2)
+				self->bot.bi.look_at[2] += BOTLIB_EnemyAimDz(self);
 		}
 		else // Look where enemy was last
 		{

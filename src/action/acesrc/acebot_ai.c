@@ -1048,6 +1048,40 @@ static qboolean bot_in_view(edict_t *self, edict_t *other)
 	return dy <= BOT_FOV_YAW && dp <= BOT_FOV_PITCH;
 }
 
+// Can it see any of him from its eyes: his middle, then his head, then his
+// legs ("bot_seeparts"). Eye to eye only, the bots did not see a man with
+// his head under a crate or his legs round a corner; players had a man
+// near their aim twice as much of the time as the bots, at range.
+// *dz: the height over his origin to aim at, the part seen
+static float bot_aim_dz[MAX_EDICTS_BOTS];
+float BOTLIB_EnemyAimDz(edict_t *self)
+{
+	int me = self - g_edicts;
+	return me >= 1 && me < MAX_EDICTS_BOTS ? bot_aim_dz[me] : 0;
+}
+static qboolean bot_sees_part(edict_t *self, const vec3_t eyes, edict_t *other, float *dz)
+{
+	float parts[3] = { 0, (float)other->viewheight, -16 };
+	int n = BOTLIB_FireAB(self) && gi.cvar("bot_seeparts", "1", 0)->value > 0 ? 3 : 0;
+	if (!n) {
+		vec3_t p = { other->s.origin[0], other->s.origin[1], other->s.origin[2] + other->viewheight };
+		trace_t tr = gi.trace((float *)eyes, NULL, NULL, p, self, MASK_SHOT);
+		*dz = 0;
+		return tr.ent == other;
+	}
+	for (int i = 0; i < n; i++) {
+		if (i == 2 && other->maxs[2] == CROUCHING_MAXS2)
+			continue;       // crouched: no legs under him to see
+		vec3_t p = { other->s.origin[0], other->s.origin[1], other->s.origin[2] + parts[i] };
+		trace_t tr = gi.trace((float *)eyes, NULL, NULL, p, self, MASK_SHOT);
+		if (tr.ent == other) {
+			*dz = parts[i];
+			return true;
+		}
+	}
+	return false;
+}
+
 // would the bot notice him now (he being in sight)
 static qboolean bot_notices(edict_t *self, edict_t *other)
 {
@@ -1128,8 +1162,22 @@ static qboolean bot_takes_fight(edict_t *self, edict_t *other)
 	if (me < 1 || me >= MAX_EDICTS_BOTS || him < 1 || him >= MAX_EDICTS_BOTS)
 		return true;
 
-	if (bot_sense[me].avoid_until[him] > level.framenum)
+	if (bot_sense[me].avoid_until[him] > level.framenum) {
+		// let be, backed off from or flanked - but on its aim, near enough
+		// to hit, he is shot as a player shoots what lines up ("bot_snapfire",
+		// degrees; 46% of the bots' sightings were passed up so, and him
+		// in the crosshair with them)
+		float snap = BOTLIB_FireAB(self) ? gi.cvar("bot_snapfire", "10", 0)->value : 0;
+		if (snap > 0 && Distance(self->s.origin, other->s.origin) < 1500) {
+			vec3_t d, ang;
+			VectorSubtract(other->s.origin, self->s.origin, d);
+			vectoangles(d, ang);
+			if (fabsf(bot_angle180(ang[YAW] - self->client->v_angle[YAW])) < snap &&
+				fabsf(bot_angle180(ang[PITCH] - self->client->v_angle[PITCH])) < snap)
+				return true;
+		}
 		return false;
+	}
 	if (level.framenum - bot_sense[me].noticed_at[him] < 2 * HZ)
 		return true;            // the same sighting: decided already
 	float dist = Distance(self->s.origin, other->s.origin);
@@ -1278,13 +1326,13 @@ qboolean BOTLIB_FindEnemy(edict_t *self)
 			//if (infront(self, players[i]))
 			//	weight += INFRONT_WEIGHT;
 
-			// Target is visible
-			trace_t tr = gi.trace(eyes, NULL, NULL, enemy_eyes, self, MASK_SHOT);
-			if (tr.ent && tr.ent->health > 0 && tr.ent->solid == SOLID_BBOX)
+			// Target is visible (any of him: bot_sees_part)
+			float dz;
+			if (players[i]->health > 0 && players[i]->solid == SOLID_BBOX && bot_sees_part(self, eyes, players[i], &dz))
 			{
 				// what a player would notice: in his view, heard, or the one
 				// who just hit him - and then whether he takes it on
-				if (tr.ent == players[i] && bot_notices(self, players[i]) && bot_takes_fight(self, players[i])) {
+				if (bot_notices(self, players[i]) && bot_takes_fight(self, players[i])) {
 					weight += VISIBLE_WEIGHT + INFRONT_WEIGHT;
 					int him = players[i] - g_edicts;
 					if (me_num >= 1 && me_num < MAX_EDICTS_BOTS && him >= 0 && him < MAX_EDICTS_BOTS)
@@ -1338,10 +1386,12 @@ qboolean BOTLIB_FindEnemy(edict_t *self)
 		VectorCopy(self->enemy->s.origin, enemy_eyes);
 		enemy_eyes[2] += self->enemy->viewheight; // Get our enemy eye level (standing and crouching)
 
-		// Check if target is visible
-		trace_t tr = gi.trace(eyes, NULL, NULL, enemy_eyes, self, MASK_SHOT);
-		if (tr.ent && tr.ent->health > 0 && tr.ent->solid == SOLID_BBOX)
+		// Check if target is visible (any of him)
+		float dz = 0;
+		if (self->enemy->health > 0 && self->enemy->solid == SOLID_BBOX && bot_sees_part(self, eyes, self->enemy, &dz))
 		{
+			if (me_num >= 1 && me_num < MAX_EDICTS_BOTS)
+				bot_aim_dz[me_num] = dz;
 			// Minimum time to remember an enemy is 15 seconds, maximum is 30 seconds
 			float remember_time = min((BOTLIB_SkillMultiplier(self->bot.skill.overall, true) * 15), 15);
 			if (remember_time > 30)
