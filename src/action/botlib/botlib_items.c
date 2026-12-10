@@ -271,6 +271,17 @@ void BOTLIB_SkillLoadout(edict_t *self)
 				ACEAI_Cmd_Choose_Weapon_Num(self, good[rand() % n]);
 		}
 	}
+	if (skill > 9) {
+		// the best mostly with a rifle: a third of them with the sniper
+		// rifle lost skill 10 its rounds against 7 (5-13; 20-14 with M4s
+		// alone). "bot_sniper_top": the share of the sniper rifle at 10
+		float share = gi.cvar("bot_sniper_top", "0.1", 0)->value;
+		int w = random() < share ? SNIPER_NUM : random() < 0.67f ? M4_NUM : MP5_NUM;
+		if (!WPF_ALLOWED(w))
+			w = WPF_ALLOWED(M4_NUM) ? M4_NUM : WPF_ALLOWED(MP5_NUM) ? MP5_NUM : SNIPER_NUM;
+		if (WPF_ALLOWED(w))
+			ACEAI_Cmd_Choose_Weapon_Num(self, w);
+	}
 	if (skill > 5 && ITF_ALLOWED(KEV_NUM))
 		ACEAI_Cmd_Choose_Item_Num(self, KEV_NUM);
 }
