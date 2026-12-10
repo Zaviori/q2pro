@@ -156,6 +156,10 @@ void BOTLIB_PickLongRangeGoal(edict_t* self)
 	//=======================
 	if (self->bot.state == BOT_MOVE_STATE_NAV)
 	{
+		// round start on a spawn the players ran from: one of their routes
+		if (BOTLIB_RouteGoal(self))
+			return;
+
 		//self->bot.get_item = NULL;
 		//if (BOTLIB_NeedWeaponOrAmmo(self))
 		//if (random() < 0.75 && self->client->weapon == FindItem(MK23_NAME) || self->client->weapon == FindItem(DUAL_NAME))
@@ -997,6 +1001,192 @@ short BOTLIB_FindVisibleAllies(edict_t* self)
 }
 
 // Find all viable enemies
+/*
+ * What a player would notice, and whether he takes the fight.
+ *
+ * A player sees about his field of view - 90 to 110 degrees across - not
+ * all round: an enemy is noticed inside BOT_FOV_YAW / BOT_FOV_PITCH of the
+ * view, or close enough to be heard (BOT_HEAR), or when he hits the bot.
+ * And not every enemy seen is fought: players often turn away from one,
+ * hurt, outnumbered, or just not wanting that fight - a bot that notices a
+ * new enemy may let him be for a few seconds (bot_avoid the base chance),
+ * going away from him (botlib_opening.c's pieces), unless he hits the bot
+ * or comes close.
+ */
+#define BOT_FOV_YAW     50      // degrees either side of the view
+#define BOT_FOV_PITCH   40
+#define BOT_HEAR        200     // units
+#define BOT_HURT_KEEP   2       // seconds an enemy who hit the bot is known wherever he is
+#define BOT_AVOID_MIN   3       // seconds a passed-up enemy is left be
+#define BOT_AVOID_MAX   6
+#define BOT_AVOID_NEAR  300     // closer than this: little choice but to fight
+#define MAX_EDICTS_BOTS (MAX_CLIENTS + 1)
+
+static struct {
+	int     health;                         // last frame's
+	int     hurt_by, hurt_at;               // edict number and frame of the last hit taken
+	int     avoid_until[MAX_EDICTS_BOTS];   // by the enemy's edict number
+	int     noticed_at[MAX_EDICTS_BOTS];    // last frame each enemy was in the bot's notice
+	vec3_t  flee_from;
+	int     flee_until;
+} bot_sense[MAX_EDICTS_BOTS];
+
+static float bot_angle180(float a)
+{
+	a = fmodf(a + 180, 360);
+	return a < 0 ? a + 180 : a - 180;
+}
+
+static qboolean bot_in_view(edict_t *self, edict_t *other)
+{
+	vec3_t d, ang;
+	VectorSubtract(other->s.origin, self->s.origin, d);
+	d[2] += other->viewheight - self->viewheight;
+	vectoangles(d, ang);
+	float dy = fabsf(bot_angle180(ang[YAW] - self->client->v_angle[YAW]));
+	float dp = fabsf(bot_angle180(ang[PITCH] - self->client->v_angle[PITCH]));
+	return dy <= BOT_FOV_YAW && dp <= BOT_FOV_PITCH;
+}
+
+// would the bot notice him now (he being in sight)
+static qboolean bot_notices(edict_t *self, edict_t *other)
+{
+	int me = self - g_edicts, him = other - g_edicts;
+	static cvar_t *bot_fov;
+	if (!bot_fov)
+		bot_fov = gi.cvar("bot_fov", "1", 0);
+	if (bot_fov->value <= 0 || bot_in_view(self, other))
+		return true;
+	if (Distance(self->s.origin, other->s.origin) < BOT_HEAR)
+		return true;
+	return me >= 0 && me < MAX_EDICTS_BOTS && bot_sense[me].hurt_by == him && level.framenum - bot_sense[me].hurt_at < BOT_HURT_KEEP * HZ;
+}
+
+// Is it going away from someone it passed up? Where from, if so.
+qboolean BOTLIB_FleeFrom(edict_t *self, vec3_t from)
+{
+	int me = self - g_edicts;
+	if (me < 1 || me >= MAX_EDICTS_BOTS || bot_sense[me].flee_until <= level.framenum)
+		return false;
+	VectorCopy(bot_sense[me].flee_from, from);
+	return true;
+}
+
+// How ready for a fight: 0 (no) to 1, from health and the weapon in hand -
+// rounds in it, spare magazines, a reload under way
+static float bot_readiness(edict_t *self, float *loaded_out, qboolean *spares_out)
+{
+	gclient_t *cl = self->client;
+	float loaded = 1;
+	qboolean spares = true;
+	if (cl->weapon) {
+		int num = cl->weapon->typeNum, max = 0;
+		switch (num) {
+		case MK23_NUM: max = cl->mk23_max; break;
+		case DUAL_NUM: max = cl->dual_max; break;
+		case MP5_NUM: max = cl->mp5_max; break;
+		case M4_NUM: max = cl->m4_max; break;
+		case M3_NUM: max = cl->shot_max; break;
+		case HC_NUM: max = cl->cannon_max; break;
+		case SNIPER_NUM: max = cl->sniper_max; break;
+		default: break;
+		}
+		if (max > 0) {
+			loaded = (float)BOTLIB_CheckWeaponLoadedAmmo(self, num) / max;
+			gitem_t *ammo = cl->weapon->ammo ? FindItem(cl->weapon->ammo) : NULL;
+			spares = ammo && cl->inventory[ITEM_INDEX(ammo)] > 0;
+		}
+	}
+	if (loaded_out)
+		*loaded_out = loaded;
+	if (spares_out)
+		*spares_out = spares;
+	float health = self->health / 100.0f;
+	float gun = loaded > 0.3f ? 1 : loaded > 0 ? 0.6f : (spares ? 0.25f : 0.05f);
+	if (cl->weaponstate == WEAPON_RELOADING)
+		gun = 0.3f;
+	return Q_clipf(health, 0, 1) * gun;
+}
+
+// a flank (botlib_opening.c) done or given up: him to be fought again
+void BOTLIB_SenseClearAvoid(edict_t *self, edict_t *other)
+{
+	int me = self - g_edicts, him = other ? other - g_edicts : -1;
+	if (me < 1 || me >= MAX_EDICTS_BOTS || him < 0 || him >= MAX_EDICTS_BOTS)
+		return;
+	bot_sense[me].avoid_until[him] = 0;
+	bot_sense[me].noticed_at[him] = 0;
+}
+
+// A new enemy noticed: take him on, or let him be for now
+static qboolean bot_takes_fight(edict_t *self, edict_t *other)
+{
+	static cvar_t *bot_avoid;
+	int me = self - g_edicts, him = other - g_edicts;
+	if (!bot_avoid)
+		bot_avoid = gi.cvar("bot_avoid", "0.2", 0);
+	if (me < 1 || me >= MAX_EDICTS_BOTS || him < 1 || him >= MAX_EDICTS_BOTS)
+		return true;
+
+	if (bot_sense[me].avoid_until[him] > level.framenum)
+		return false;
+	if (level.framenum - bot_sense[me].noticed_at[him] < 2 * HZ)
+		return true;            // the same sighting: decided already
+	float dist = Distance(self->s.origin, other->s.origin);
+	if (dist < BOT_AVOID_NEAR)
+		return true;
+	if (bot_sense[me].hurt_by == him && level.framenum - bot_sense[me].hurt_at < BOT_HURT_KEEP * HZ)
+		return true;            // he is shooting at us: answer
+
+	// outnumbered: more of them in sight than us near
+	int them = 0, us = 1;
+	for (int i = 0; i <= num_players; i++) {
+		edict_t *e = players[i];
+		if (!e || e == self || !e->inuse || e->solid == SOLID_NOT || e->health <= 0)
+			continue;
+		if (OnSameTeam(self, e)) {
+			if (Distance(e->s.origin, self->s.origin) < 512)
+				us++;
+		} else if (gi.inPVS(self->s.origin, e->s.origin) && visible(self, e, MASK_SOLID))
+			them++;
+	}
+	float loaded;
+	qboolean spares;
+	float ready = bot_readiness(self, &loaded, &spares);
+	const char *what = "fight";
+	int keep = 0;
+
+	if (ready < 0.35f || (them > us + 1 && ready < 0.7f)) {
+		// hurt, nearly empty, or badly outnumbered: away, and load up
+		what = "back off";
+		keep = BOT_AVOID_MIN + random() * (BOT_AVOID_MAX - BOT_AVOID_MIN);
+		if (loaded < 0.5f && spares)
+			BOTLIB_Reload(self);
+	} else {
+		static cvar_t *bot_flank;
+		if (!bot_flank)
+			bot_flank = gi.cvar("bot_flank", "0.3", 0);
+		float r = random();
+		if (r < bot_flank->value * (them > us ? 1.5f : 1) && dist > 400 && BOTLIB_PlanFlank(self, other)) {
+			what = "flank";
+			keep = 20;      // till the flank is done (it clears this)
+		} else if (r > 1 - bot_avoid->value * (them > us ? 1.5f : 1)) {
+			what = "let be";
+			keep = BOT_AVOID_MIN + random() * (BOT_AVOID_MAX - BOT_AVOID_MIN);
+		}
+	}
+	if (getenv("DN_SEE"))   // SEE temporary
+		gi.dprintf("DECIDE %d c%d c%d %s dist %.0f health %d loaded %.2f spares %d them %d us %d\n", (int)level.framenum, me, him, what, dist, self->health, loaded, spares, them, us);
+	if (!keep)
+		return true;
+	bot_sense[me].avoid_until[him] = level.framenum + keep * HZ;
+	if (strcmp(what, "flank")) {
+		VectorCopy(other->s.origin, bot_sense[me].flee_from);
+		bot_sense[me].flee_until = bot_sense[me].avoid_until[him];
+	}
+	return false;
+}
+
 qboolean BOTLIB_FindEnemy(edict_t *self)
 {
 	int i;
@@ -1009,6 +1199,19 @@ qboolean BOTLIB_FindEnemy(edict_t *self)
 
 	//int enemies[128]; // Store the enemies we find
 	self->bot.enemies_num = 0;
+
+	int me_num = self - g_edicts;
+	if (me_num >= 1 && me_num < MAX_EDICTS_BOTS) {
+		if (self->health < bot_sense[me_num].health && self->client->attacker && self->client->attacker->client) {
+			int him = self->client->attacker - g_edicts;
+			bot_sense[me_num].hurt_by = him;
+			bot_sense[me_num].hurt_at = level.framenum;
+			if (him >= 0 && him < MAX_EDICTS_BOTS)
+				bot_sense[me_num].avoid_until[him] = 0;     // he shot us: no letting him be
+			bot_sense[me_num].flee_until = 0;
+		}
+		bot_sense[me_num].health = self->health;
+	}
 
 	// If a player enables notarget, disable search for ALL enemies
 	for (i = 0; i <= num_players; i++)
@@ -1078,11 +1281,14 @@ qboolean BOTLIB_FindEnemy(edict_t *self)
 			trace_t tr = gi.trace(eyes, NULL, NULL, enemy_eyes, self, MASK_SHOT);
 			if (tr.ent && tr.ent->health > 0 && tr.ent->solid == SOLID_BBOX)
 			{
-				weight += VISIBLE_WEIGHT;
-
-				// Target is in front and visible
-				if (infront(self, tr.ent))
-					weight += INFRONT_WEIGHT;
+				// what a player would notice: in his view, heard, or the one
+				// who just hit him - and then whether he takes it on
+				if (tr.ent == players[i] && bot_notices(self, players[i]) && bot_takes_fight(self, players[i])) {
+					weight += VISIBLE_WEIGHT + INFRONT_WEIGHT;
+					int him = players[i] - g_edicts;
+					if (me_num >= 1 && me_num < MAX_EDICTS_BOTS && him >= 0 && him < MAX_EDICTS_BOTS)
+						bot_sense[me_num].noticed_at[him] = level.framenum;
+				}
 			}
 
 			/*
@@ -1121,6 +1327,10 @@ qboolean BOTLIB_FindEnemy(edict_t *self)
 		}
 	}
 
+	// an enemy it has decided to let be is not its enemy
+	if (self->enemy && me_num >= 1 && me_num < MAX_EDICTS_BOTS && (self->enemy - g_edicts) >= 0 && (self->enemy - g_edicts) < MAX_EDICTS_BOTS &&
+		bot_sense[me_num].avoid_until[self->enemy - g_edicts] > level.framenum)
+		self->enemy = NULL;
 	// Check if bot can still attack existing enemy
 	if (self->enemy && self->enemy->solid != SOLID_NOT && (self->enemy->flags & FL_NOTARGET) == 0 && self->enemy->client && self->enemy->client->uvTime == 0)
 	{

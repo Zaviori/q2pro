@@ -553,6 +553,7 @@ extern cvar_t       *sv_trunc_packet_entities;
 extern cvar_t       *sv_prioritize_entities;
 
 extern cvar_t       *sv_strafejump_hack;
+extern cvar_t       *sv_waterjump_hack;
 #if USE_PACKETDUP
 extern cvar_t       *sv_packetdup_hack;
 #endif

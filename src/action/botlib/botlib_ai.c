@@ -118,6 +118,426 @@ void BOTLIB_Init(edict_t* self)
 // BOTLIB_BotInputToUserCommand
 // Translates bot input to actual Q2 movement calls
 //==============
+// Hopping and crouch shooting, the way players move.
+//
+// Hopping: a running bot jumps again the frame it lands (the jump comes
+// before ground friction, so a landing costs no speed) and steers in the
+// air to gain speed, as players strafe-jump. With sv_airaccelerate 0 the
+// air acceleration is PM_Accelerate(wishdir, 300, 1): velocity along the
+// wish direction grows up to 300, by at most 300 * frametime a frame, so
+// the gain is greatest with the wish direction turned off the velocity by
+// acos((300 - 300 * frametime) / speed) - the faster, the wider. The bot
+// turns that way toward where it is going (the furthest node of its path
+// it can run straight at), and when it is already on line it takes the
+// sides by turns, a hop each, the zig-zag a player's hops make.
+//   bot_hop           chance per landing to hop on (0 off, 1 always)
+//   bot_hop_maxspeed  no gain past this (players reach 500-650)
+//
+// Crouch shooting: players crouch to shoot (the spread is smaller). When
+// a bot opens fire it decides, by "bot_crouchshoot" (a chance per
+// engagement), whether to crouch for it, if it still has the shot from
+// crouch height; it does not hop while it shoots.
+
+#define HOP_WISH        300     // pmove's maxspeed: the most a move key asks
+#define HOP_LOOK        512     // how far down the path it aims
+#define HOP_FIRE_HOLD   5       // frames (at 10 Hz) a shot keeps it in the fight
+
+static struct {
+	qboolean    hopping;        // in the air from a hop of ours
+	int         side;           // which side it gains on when on line: +1/-1
+	int         last_fire;      // level.framenum it last fired
+	int         fight_start;
+	qboolean    crouch;         // this engagement: crouched
+} hop_state[MAX_CLIENTS + 1];
+
+// the link type from one node to another, INVALID if none
+static int BOTLIB_HopLink(int from, int to)
+{
+	if (from < 0 || to < 0 || from >= numnodes || to >= numnodes)
+		return INVALID;
+	for (int l = 0; l < nodes[from].num_links; l++)
+		if (nodes[from].links[l].targetNode == to)
+			return nodes[from].links[l].targetNodeType;
+	return INVALID;
+}
+
+static qboolean BOTLIB_HopWalkLink(int type)
+{
+	return type == NODE_MOVE || type == NODE_STEP;
+}
+
+// floor all the way along the straight run from here to `to`: a corner
+// cut must not run off an edge
+static qboolean BOTLIB_HopFloor(edict_t *ent, const vec3_t to)
+{
+	static const vec3_t fmins = { -4, -4, 0 }, fmaxs = { 4, 4, 0 };
+	vec3_t d;
+	VectorSubtract(to, ent->s.origin, d);
+	float len = VectorLength(d);
+	for (float f = 32; f < len; f += 32) {
+		vec3_t p, below;
+		VectorMA(ent->s.origin, f / len, d, p);
+		VectorCopy(p, below);
+		below[2] -= 24 + STEPSIZE + 12;
+		trace_t tr = gi.trace(p, (float *)fmins, (float *)fmaxs, below, ent, MASK_PLAYERSOLID);
+		if (tr.fraction == 1 && !tr.startsolid)
+			return false;
+	}
+	return true;
+}
+
+// a link that is run along: a walk, a step, a drop of a stair or two (the
+// demo nav calls many of those drops), or none at all where the bot
+// library's current node lags (the line and floor tests then decide)
+static qboolean BOTLIB_HopRunLink(int from, int to)
+{
+	int type = BOTLIB_HopLink(from, to);
+	if (BOTLIB_HopWalkLink(type) || type == INVALID)
+		return true;
+	return type == NODE_STAND_DROP && from >= 0 && to >= 0 && nodes[from].origin[2] - nodes[to].origin[2] <= 2 * STEPSIZE;
+}
+
+// where to steer: the furthest node down the path that is walked to, about
+// level, within HOP_LOOK, and that a body can run at in a straight line.
+// False when the way ahead is no run (a drop, a jump, a ladder next).
+static qboolean BOTLIB_HopTarget(edict_t *ent, vec3_t out)
+{
+	int cur = ent->bot.current_node, next = ent->bot.next_node;
+	static const vec3_t mins = { -16, -16, -24 + STEPSIZE }, maxs = { 16, 16, 32 };
+
+	static int why[6];  // SPD temporary
+	if (getenv("DN_SPD") && level.framenum % 600 == 0 && (why[0]|why[1]|why[2]|why[3]|why[4]|why[5])) { gi.dprintf("HOPWHY link %d z %d far %d trace %d floor %d ok %d\n", why[0], why[1], why[2], why[3], why[4], why[5]); memset(why, 0, sizeof(why)); }
+	if (next < 0 || next >= numnodes || !BOTLIB_HopRunLink(cur, next)) {
+		why[0]++;
+		return false;
+	}
+	// the next node itself (or HOP_LOOK of the way to it) a straight run
+	// away, no steeper than a stair: off the path (knocked aside, fallen)
+	// it is botlib's to find the way back
+	{
+		vec3_t d, to;
+		VectorSubtract(nodes[next].origin, ent->s.origin, d);
+		float hor = sqrtf(d[0] * d[0] + d[1] * d[1]);
+		if (fabsf(d[2]) > 2 * STEPSIZE + hor) { why[1]++; return false; }
+		VectorCopy(nodes[next].origin, to);
+		if (hor > HOP_LOOK) {
+			VectorMA(ent->s.origin, HOP_LOOK / hor, d, to);
+			why[2]++;
+		}
+		trace_t tr = gi.trace(ent->s.origin, (float *)mins, (float *)maxs, to, ent, MASK_PLAYERSOLID);
+		if (tr.fraction < 1) { why[3]++; return false; }
+		if (!BOTLIB_HopFloor(ent, to)) { why[4]++; return false; }
+		why[5]++;
+		VectorCopy(to, out);
+		if (hor > HOP_LOOK)
+			return true;
+	}
+
+	// down the path from the next node
+	int i = 0;
+	while (i < ent->bot.node_list_count && ent->bot.node_list[i] != next)
+		i++;
+	for (int prev = next; i + 1 < ent->bot.node_list_count; i++) {
+		int n = ent->bot.node_list[i + 1];
+		vec3_t d;
+		if (n < 0 || n >= numnodes || !BOTLIB_HopRunLink(prev, n) || BOTLIB_HopLink(prev, n) == INVALID)
+			break;
+		VectorSubtract(nodes[n].origin, ent->s.origin, d);
+		if (fabsf(nodes[n].origin[2] - nodes[prev].origin[2]) > 2 * STEPSIZE || VectorLength(d) > HOP_LOOK)
+			break;
+		trace_t tr = gi.trace(ent->s.origin, (float *)mins, (float *)maxs, nodes[n].origin, ent, MASK_PLAYERSOLID);
+		if (tr.fraction < 1)
+			break;
+		if (!BOTLIB_HopFloor(ent, nodes[n].origin))
+			break;          // the straight line runs over a drop
+		VectorCopy(nodes[n].origin, out);
+		prev = n;
+	}
+	return true;
+}
+
+// the wish direction (horizontal, unit) that gains the most speed while
+// turning toward target
+static void BOTLIB_HopWish(edict_t *ent, const vec3_t target, float frametime, float maxspeed, vec3_t wish)
+{
+	// as fast as it may toward the target: the push whose velocity at the end
+	// of the frame, stepped as the player movement steps it, comes nearest
+	// that (botlib_opening.c) - the strafe angle that gains most when on
+	// line, a turn traded for speed when not
+	vec3_t v = { ent->velocity[0], ent->velocity[1], 0 }, t, vd;
+	if (gi.cvar("bot_hop_search", "1", 0)->value <= 0) {    // A/B temporary: the old fixed angle
+		int self = ent - g_edicts;
+		float speed = VectorNormalize(v);
+		VectorSubtract(target, ent->s.origin, t);
+		t[2] = 0;
+		if (VectorNormalize(t) < 1)
+			VectorCopy(v, t);
+		if (speed < 1) {
+			VectorCopy(t, wish);
+			return;
+		}
+		float cross = v[0] * t[1] - v[1] * t[0], dot = DotProduct(v, t);
+		int side = cross >= 0 ? 1 : -1;
+		float theta;
+		if (dot < 0.5f)
+			theta = M_PI / 2;
+		else if (speed >= maxspeed)
+			theta = acosf(Q_clipf(dot, -1, 1));
+		else {
+			float c = (HOP_WISH - HOP_WISH * frametime) / speed;
+			theta = c >= 1 ? 0 : acosf(c);
+			if (dot > 0.99f)
+				side = hop_state[self].side;
+		}
+		float cs = cosf(theta), sn = sinf(theta) * side;
+		wish[0] = v[0] * cs - v[1] * sn;
+		wish[1] = v[0] * sn + v[1] * cs;
+		wish[2] = 0;
+		return;
+	}
+	VectorSubtract(target, ent->s.origin, t);
+	t[2] = 0;
+	if (VectorNormalize(t) < 1)
+		VectorNormalize2(v, t);
+	VectorScale(t, maxspeed, vd);
+	BOTLIB_BestPush(v, vd, ent->groundentity != NULL, wish);
+	if (VectorLength(wish) < 0.5f)
+		VectorCopy(t, wish);
+}
+
+// the wish direction as move keys, against the view the move is made with
+static void BOTLIB_HopKeys(bot_input_t *bi, const vec3_t wish, usercmd_t *ucmd)
+{
+	vec3_t angles = { 0, bi->viewangles[YAW], 0 }, forward, right;
+
+	AngleVectors(angles, forward, right, NULL);
+	ucmd->forwardmove = SPEED_RUN * DotProduct(wish, forward);
+	ucmd->sidemove = SPEED_RUN * DotProduct(wish, right);
+}
+
+// Where a hopping player looks: along the way he flies. A strafe jump is
+// forward and a side key together, so the move is 45 degrees off the view
+// and the view runs with the velocity, ahead of it by what the steering
+// angle has past those 45 (turning hard: up to 45 more, into the turn).
+// Turned at most HOP_TURN a frame, as a mouse does; the move keys are
+// then taken against the view it ends at. Not while it has someone to
+// aim at - the aim is botlib's.
+static float HopAngle180(float a)
+{
+	a = fmodf(a + 180, 360);
+	return a < 0 ? a + 180 : a - 180;
+}
+
+#define HOP_TURN        20      // degrees a frame (10 Hz): about a player's 90th percentile
+
+static void BOTLIB_HopView(edict_t *ent, bot_input_t *bi, usercmd_t *ucmd, const vec3_t wish)
+{
+	if (ent->bot.see_enemies)
+		return;
+
+	float wish_yaw = RAD2DEG(atan2f(wish[1], wish[0])), want = wish_yaw;
+	if (ent->velocity[0] * ent->velocity[0] + ent->velocity[1] * ent->velocity[1] > 100 * 100) {
+		float vel_yaw = RAD2DEG(atan2f(ent->velocity[1], ent->velocity[0]));
+		float off = HopAngle180(wish_yaw - vel_yaw);
+		float lead = fabsf(off) > 45 ? (fabsf(off) - 45) * (off > 0 ? 1 : -1) : 0;
+		want = vel_yaw + Q_clipf(lead, -45, 45);
+	}
+	float cur = bi->viewangles[YAW];
+	float turn = Q_clipf(HopAngle180(want - cur), -HOP_TURN * game.framediv, HOP_TURN * game.framediv);
+	// framediv: HOP_TURN is per 10 Hz frame; at 40 Hz a quarter of it a frame
+	turn /= game.framediv;
+	bi->viewangles[YAW] = anglemod(cur + turn);
+	ucmd->angles[YAW] = ANGLE2SHORT(bi->viewangles[YAW]);
+}
+
+// A hop cannot turn: in the air the velocity changes by at most 300 *
+// frametime a frame, so a bot that takes off going the wrong way flies on
+// into whatever is there, and the wall stops it dead - the jerk. It takes
+// off only going within HOP_ALIGN of where it is heading, with the flight
+// clear: a body, at the middle of the jump's height, swept along the
+// velocity as far as a hop carries it.
+#define HOP_ALIGN       0.82f   // cos 35 degrees
+#define HOP_AIRTIME     0.675f  // a 270 u/s jump under 800 gravity
+
+static qboolean BOTLIB_HopClear(edict_t *ent, const vec3_t target)
+{
+	vec3_t v = { ent->velocity[0], ent->velocity[1], 0 }, t, start, end;
+	float speed = VectorNormalize(v);
+
+	VectorSubtract(target, ent->s.origin, t);
+	t[2] = 0;
+	VectorNormalize(t);
+	if (DotProduct(v, t) < HOP_ALIGN)
+		return false;
+
+	VectorCopy(ent->s.origin, start);
+	start[2] += 24;     // about half way up a 45 unit hop
+	VectorMA(start, speed * HOP_AIRTIME, v, end);
+	trace_t tr = gi.trace(ent->s.origin, ent->mins, ent->maxs, start, ent, MASK_PLAYERSOLID);
+	if (tr.fraction < 1)
+		return false;
+	tr = gi.trace(start, ent->mins, ent->maxs, end, ent, MASK_PLAYERSOLID);
+	return tr.fraction == 1;
+}
+
+// a hop from the ground, where the way ahead is a run: true if it jumped
+static qboolean BOTLIB_HopTakeoff(edict_t *ent, bot_input_t *bi, usercmd_t *ucmd, float frametime, float chance, float maxspeed)
+{
+	int self = ent - g_edicts;
+	vec3_t target, wish, up, d;
+	trace_t tr;
+
+	if (ucmd->upmove != 0 || (ucmd->forwardmove == 0 && ucmd->sidemove == 0))
+		return false;
+	if (ent->velocity[0] * ent->velocity[0] + ent->velocity[1] * ent->velocity[1] < 150 * 150)
+		return false;         // up to speed first
+	if (!BOTLIB_HopTarget(ent, target))
+		return false;
+	VectorSubtract(target, ent->s.origin, d);
+	if (d[0] * d[0] + d[1] * d[1] < 64 * 64)
+		return false;
+	VectorCopy(ent->s.origin, up);
+	up[2] += 40;            // a jump's room overhead
+	tr = gi.trace(ent->s.origin, ent->mins, ent->maxs, up, ent, MASK_PLAYERSOLID);
+	if (tr.fraction < 1)
+		return false;
+	if (!BOTLIB_HopClear(ent, target))
+		return false;         // line up on the ground first
+	if (random() >= chance)
+		return false;
+
+	ucmd->upmove = SPEED_RUN;
+	hop_state[self].hopping = true;
+	hop_state[self].side = hop_state[self].side > 0 ? -1 : 1;     // the other side this hop
+	// the jump is made before the friction, and this frame's move is in the air
+	BOTLIB_HopWish(ent, target, frametime, maxspeed, wish);
+	BOTLIB_HopView(ent, bi, ucmd, wish);
+	BOTLIB_HopKeys(bi, wish, ucmd);
+	return true;
+}
+
+// Running on the ground, a player turns as the mouse does. Botlib's walk
+// aims straight at the next node (they are some 50 units apart) and the
+// ground acceleration, 300 u/s a frame at 10 Hz, swings the velocity round
+// in one frame - and landing fast without hopping on, the friction takes
+// most of the speed in that same frame. The move botlib wants is kept,
+// turned from the velocity by at most HOP_RUNOUT_TURN a frame, on walks.
+#define HOP_RUNOUT_TURN 30      // degrees a frame (10 Hz)
+#define HOP_RUNOUT_MIN  150     // u/s: any run, not only a fast landing - botlib's walk turns at once
+
+static void BOTLIB_HopRunOut(edict_t *ent, bot_input_t *bi, usercmd_t *ucmd)
+{
+	vec3_t angles = { 0, bi->viewangles[YAW], 0 }, forward, right, want, v, wish;
+	float speed = sqrtf(ent->velocity[0] * ent->velocity[0] + ent->velocity[1] * ent->velocity[1]);
+
+	if (speed < HOP_RUNOUT_MIN || ucmd->upmove != 0 || (ucmd->forwardmove == 0 && ucmd->sidemove == 0))
+		return;
+	if (!BOTLIB_HopWalkLink(BOTLIB_HopLink(ent->bot.current_node, ent->bot.next_node)))
+		return;         // drops, ladders, jumps: botlib's own
+	AngleVectors(angles, forward, right, NULL);
+	for (int i = 0; i < 2; i++)
+		want[i] = forward[i] * ucmd->forwardmove + right[i] * ucmd->sidemove;
+	want[2] = 0;
+	VectorNormalize(want);
+	VectorSet(v, ent->velocity[0] / speed, ent->velocity[1] / speed, 0);
+
+	float a = HopAngle180(RAD2DEG(atan2f(want[1], want[0]) - atan2f(v[1], v[0])));
+	float lim = HOP_RUNOUT_TURN / (float)game.framediv;
+	if (fabsf(a) <= lim)
+		return;
+	float r = DEG2RAD(a > 0 ? lim : -lim), cs = cosf(r), sn = sinf(r);
+	wish[0] = v[0] * cs - v[1] * sn;
+	wish[1] = v[0] * sn + v[1] * cs;
+	wish[2] = 0;
+	BOTLIB_HopKeys(bi, wish, ucmd);
+}
+
+// the ground turn limit also when not hopping (bot_hop 0, or in a fight
+// without the crouch)
+static void BOTLIB_HopGroundOnly(edict_t *ent, bot_input_t *bi, usercmd_t *ucmd)
+{
+	if (ent->groundentity && !ent->waterlevel)
+		BOTLIB_HopRunOut(ent, bi, ucmd);
+}
+
+static void BOTLIB_Hop(edict_t *ent, bot_input_t *bi, usercmd_t *ucmd, qboolean fired)
+{
+	static cvar_t *bot_hop, *bot_hop_maxspeed, *bot_crouchshoot;
+	int self = ent - g_edicts;
+	vec3_t target, wish;
+
+	if (!bot_hop) {
+		bot_hop = gi.cvar("bot_hop", "1", 0);
+		bot_hop_maxspeed = gi.cvar("bot_hop_maxspeed", "600", 0);
+		bot_crouchshoot = gi.cvar("bot_crouchshoot", "0.85", 0);
+	}
+	if (self < 1 || self > MAX_CLIENTS)
+		return;
+
+	// the fight: a shot now, or a moment ago
+	if (fired) {
+		if (level.framenum - hop_state[self].last_fire > HOP_FIRE_HOLD * game.framediv) {
+			// a new engagement: crouch for it, if the shot is there from down low
+			hop_state[self].fight_start = level.framenum;
+			hop_state[self].crouch = false;
+			if (ent->enemy && random() < bot_crouchshoot->value) {
+				ent->s.origin[2] -= 14;
+				hop_state[self].crouch = ACEAI_CheckShot(ent);
+				ent->s.origin[2] += 14;
+			}
+		}
+		hop_state[self].last_fire = level.framenum;
+	}
+	qboolean fighting = level.framenum - hop_state[self].last_fire <= HOP_FIRE_HOLD * game.framediv;
+	if (fighting && hop_state[self].crouch && ent->groundentity && !ent->waterlevel &&
+	    !(bi->actionflags & (ACTION_JUMP | ACTION_BOXJUMP | ACTION_JUMPPAD))) {
+		ucmd->upmove = -SPEED_RUN;
+		hop_state[self].hopping = false;
+		return;
+	}
+
+	if (bot_hop->value <= 0 || fighting || ent->client->leg_damage || ent->waterlevel ||
+	    (bi->actionflags & (ACTION_JUMP | ACTION_BOXJUMP | ACTION_JUMPPAD | ACTION_CROUCH | ACTION_HOLDJUMP))) {
+		hop_state[self].hopping = false;
+		if (!(bi->actionflags & (ACTION_JUMP | ACTION_BOXJUMP | ACTION_JUMPPAD | ACTION_CROUCH | ACTION_HOLDJUMP)))
+			BOTLIB_HopGroundOnly(ent, bi, ucmd);
+		return;
+	}
+	float frametime = ucmd->msec * 0.001f;
+	if (getenv("DN_SPD"))   // SPD temporary
+		gi.dprintf("SPD %d c%d %.0f %d %.0f %.0f\n", (int)level.framenum, self, sqrtf(ent->velocity[0] * ent->velocity[0] + ent->velocity[1] * ent->velocity[1]), ent->groundentity != NULL, ent->s.origin[0], ent->s.origin[1]);
+
+	if (!ent->groundentity) {
+		// in the air: steer for speed, from a hop of ours only
+		if (!hop_state[self].hopping || !BOTLIB_HopTarget(ent, target))
+			return;
+		BOTLIB_HopWish(ent, target, frametime, bot_hop_maxspeed->value, wish);
+		BOTLIB_HopView(ent, bi, ucmd, wish);
+		BOTLIB_HopKeys(bi, wish, ucmd);
+		ucmd->upmove = 0;       // let go, so the landing can jump again
+		return;
+	}
+
+	// on the ground: hop on, or start, where the way ahead is a run
+	hop_state[self].hopping = false;
+	if (BOTLIB_HopTakeoff(ent, bi, ucmd, frametime, bot_hop->value, bot_hop_maxspeed->value))
+		return;
+	// or run it: at the furthest point down the path it can run straight
+	// to, corners cut, strafing for speed as players do on the ground
+	if (gi.cvar("bot_hop_search", "1", 0)->value > 0 && ucmd->upmove == 0 && (ucmd->forwardmove || ucmd->sidemove) && BOTLIB_HopTarget(ent, target)) {
+		BOTLIB_HopWish(ent, target, frametime, bot_hop_maxspeed->value, wish);
+		if (getenv("DN_SPD") && ent->velocity[0] * ent->velocity[0] + ent->velocity[1] * ent->velocity[1] < 30 * 30) {  // SPD temporary
+			trace_t t1 = gi.trace(ent->s.origin, ent->mins, ent->maxs, target, ent, MASK_PLAYERSOLID);
+			gi.dprintf("STUCK %d c%d at %.0f %.0f %.0f target %.0f %.0f %.0f cur %d next %d full-hull %.2f startsolid %d hit %s end %.0f %.0f %.0f wish %.2f %.2f\n", (int)level.framenum, self,
+				ent->s.origin[0], ent->s.origin[1], ent->s.origin[2], target[0], target[1], target[2], ent->bot.current_node, ent->bot.next_node, t1.fraction, t1.startsolid, t1.ent ? (t1.ent->client ? "player" : (t1.ent->classname ? t1.ent->classname : "?")) : "-", t1.endpos[0], t1.endpos[1], t1.endpos[2], wish[0], wish[1]);
+		}
+		BOTLIB_HopView(ent, bi, ucmd, wish);
+		BOTLIB_HopKeys(bi, wish, ucmd);
+		return;
+	}
+	BOTLIB_HopRunOut(ent, bi, ucmd);
+}
+
 void BOTLIB_BotInputToUserCommand(edict_t* ent, bot_input_t* bi, usercmd_t* ucmd, vec3_t delta_angles, int time)
 {
 	vec3_t angles, forward, right;
@@ -134,8 +554,17 @@ void BOTLIB_BotInputToUserCommand(edict_t* ent, bot_input_t* bi, usercmd_t* ucmd
 
 	//set the buttons
 	if (bi->actionflags & ACTION_RESPAWN) ucmd->buttons = BUTTON_ATTACK;
+	qboolean fired = (bi->actionflags & ACTION_ATTACK) != 0;
 	if (bi->actionflags & ACTION_ATTACK) ucmd->buttons |= BUTTON_ATTACK;
 	bi->actionflags &= ~ACTION_ATTACK;
+
+	// one of the players' jumps or ladders (botlib_moves.c): made with the
+	// keys, so none of the bot library's launches and velocity writes
+	// or a player's whole round opening played back (botlib_opening.c)
+	qboolean opening = BOTLIB_OpeningActive(ent);
+	qboolean special_move = !opening && BOTLIB_MoveActive(ent);
+	if (opening || special_move)
+		bi->actionflags &= ~(ACTION_JUMP | ACTION_JUMPPAD | ACTION_BOXJUMP | ACTION_MOVEUP | ACTION_MOVEDOWN | ACTION_CROUCH | ACTION_HOLDJUMP);
 
 	/*
 	if (bi->actionflags & ACTION_TALK) ucmd->buttons |= BUTTON_TALK;
@@ -209,7 +638,7 @@ void BOTLIB_BotInputToUserCommand(edict_t* ent, bot_input_t* bi, usercmd_t* ucmd
 
 	// No movement
 	//if (VectorEmpty(bi->dir)) return;
-	if (bi->actionflags & ACTION_HOLDPOS)
+	if ((bi->actionflags & ACTION_HOLDPOS) && !opening)
 	{
 		// Kill velocity
 		bi->actionflags = 0;
@@ -423,6 +852,18 @@ void BOTLIB_BotInputToUserCommand(edict_t* ent, bot_input_t* bi, usercmd_t* ucmd
 		*/
 	}
 
+
+	if (opening)
+		BOTLIB_OpeningRun(ent, bi, ucmd);
+	else if (special_move && BOTLIB_MoveRun(ent, bi, ucmd))
+		;
+	else if (ent->bot.see_enemies && ent->enemy && !(bi->actionflags & (ACTION_JUMPPAD | ACTION_BOXJUMP)) && BOTLIB_FightRun(ent, bi, ucmd))
+		;       // the fight: a player's feet under botlib's aim
+	else {
+		if (!ent->bot.see_enemies)
+			BOTLIB_FightDone(ent);
+		BOTLIB_Hop(ent, bi, ucmd, fired);
+	}
 
 	// Air control
 	//if ((bi->actionflags & ACTION_JUMP) || (bi->actionflags & ACTION_HOLDJUMP))
@@ -858,14 +1299,21 @@ void BOTLIB_Think(edict_t* self)
 		self->bot.touch_ground = gi.trace(self->s.origin, self->mins, self->maxs, tv(self->s.origin[0], self->s.origin[1], self->s.origin[2] - 48), self, (MASK_PLAYERSOLID | MASK_OPAQUE));
 	}
 
-	if (self->bot.state == BOT_MOVE_STATE_MOVE || self->bot.state == BOT_MOVE_STATE_WANDER || self->bot.state == BOT_MOVE_STATE_STAND)
+	// a player's opening played back: its keys and view are all his, so
+	// none of the bot library's movement (it writes velocities) or looking
+	qboolean playing_opening = BOTLIB_OpeningActive(self);
+	if (!playing_opening && (self->bot.state == BOT_MOVE_STATE_MOVE || self->bot.state == BOT_MOVE_STATE_WANDER || self->bot.state == BOT_MOVE_STATE_STAND))
 	{
 		BOTLIB_FollowPath(self); // Get current and next node back from nav code.
-		BOTLIB_Wander(self, &ucmd);
+		// not over a jump or a ladder of the players' (botlib_moves.c): the
+		// keys make it, and the bot library would launch it its own way
+		if (!BOTLIB_MoveBusy(self))
+			BOTLIB_Wander(self, &ucmd);
 	}
 
 	BOTLIB_TouchingLadder(self);
-	BOTLIB_Look(self, &ucmd);
+	if (!playing_opening)
+		BOTLIB_Look(self, &ucmd);
 
 	BOTLIB_ChooseWeapon(self);
 
@@ -909,11 +1357,42 @@ void BOTLIB_Think(edict_t* self)
 end_think:
 
 	ucmd.msec = 1000 / BOT_FPS;
-	self->client->ps.pmove.pm_time = ucmd.msec / 8;
+	// No pm_time here: the player movement takes a nonzero one for a timer
+	// running (a landing, a teleport, a water jump) and skips its ladder
+	// and water jump checks while it does - set every frame, it kept the
+	// bots off every ladder, which the bot library then faked by setting
+	// their velocity. (It was not used for anything else.)
 
 	BOTLIB_BotInputToUserCommand(self, &self->bot.bi, &ucmd, self->bot.bi.viewangles, self->client->ps.pmove.pm_time);
 
-	ClientThink(self, &ucmd);
+	// The move as a player's client sends it: several commands a server
+	// frame, not one of 100 ms. The player movement takes gravity before
+	// it moves, so one 100 ms step jumps 33 units high where a player's
+	// 25 ms steps make 44 - short of a ledge a player jumps onto - and a
+	// strafe's angle holds for the whole step.
+	{
+		static cvar_t *bot_substeps;
+		if (!bot_substeps)
+			bot_substeps = gi.cvar("bot_substeps", "8", 0);
+		int steps = Q_clip((int)bot_substeps->value, 1, 10);
+		int msec = ucmd.msec;
+		// a hop through a landing: the jump pressed afresh every other step,
+		// as a player jumps the moment he lands (the player movement jumps
+		// on a new press only, and a frame's commands are all the same)
+		qboolean pulse = BOTLIB_OpeningPulse(self);
+		if (getenv("DN_POS") && self->health > 0 && team_round_going)    // POS temporary
+			gi.dprintf("POS %d c%d %.0f %.0f %.0f %.0f %d %d\n", (int)level.framenum, (int)(self - g_edicts), self->s.origin[0], self->s.origin[1], self->s.origin[2],
+				sqrtf(self->velocity[0] * self->velocity[0] + self->velocity[1] * self->velocity[1]), BOTLIB_OpeningActive(self), self->bot.see_enemies);
+		for (int st = 0; st < steps; st++) {
+			ucmd.msec = msec / steps + (st < msec % steps ? 1 : 0);
+			if (pulse)
+				ucmd.upmove = (st & 1) ? SPEED_RUN : 0;
+			ClientThink(self, &ucmd);
+			if (!self->inuse || self->health <= 0 || self->client->ps.pmove.pm_type != PM_NORMAL)
+				break;
+		}
+		ucmd.msec = msec;
+	}
 
 	self->nextthink = level.framenum + 1; //(game.framerate / BOT_FPS);
 }

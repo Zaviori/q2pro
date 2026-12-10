@@ -1,0 +1,1142 @@
+/*
+ * Openings: a bot plays back a player's round opening from the demos.
+ *
+ * sv nav_routes writes bots/nav/<map>.openings: what each player did from
+ * LIGHTS until his first shot (8 s after ACTION! at most), a tenth of a
+ * second a frame - where he was, where he looked, on the ground or not,
+ * crouched or not. A bot that spawns on the spot one of those started
+ * from takes one in the countdown and plays it back: the same view, and
+ * the keys that put it where the player was the next frame - run, jump
+ * where he jumped, strafe in the air for his speed, crouch where he did.
+ * It is let go to the bot library when the run ends, it sees an enemy,
+ * or it is held up (another bot in the way: the run does not wait).
+ *
+ *   bot_openings    the chance a bot that can takes one (1)
+ */
+
+#include "../g_local.h"
+#include "botlib.h"
+
+#define OP_MAX_RUNS     4096
+#define OP_START_XY     24      // a run is this bot's if it started this near
+#define OP_START_Z      40
+#define OP_CATCH_UP     4.0f    // per second: how fast it closes on where the player was
+#define OP_CATCH_MAX    150     // u/s at most of it
+#define OP_LOST         96      // this far from the player's track...
+#define OP_LOST_FRAMES  5       // ...this many frames running: let go
+#define OP_GONE         200     // this far at once: let go
+
+enum { OPF_GROUND = 1, OPF_CROUCH = 2 };
+
+typedef struct {
+	short   o[3];
+	short   yaw, pitch;     // tenths of a degree
+	byte    flags;
+} op_frame_t;
+
+typedef struct {
+	int         n;
+	op_frame_t  *f;
+} op_run_t;
+
+static struct {
+	char        map[MAX_QPATH];
+	qboolean    loaded;
+	op_run_t    *runs;
+	int         count;      // openings first, then the flows' pieces
+	int         nopen;
+	int         *cell_key, *cell_head, *next;   // the pieces by where they start
+} op;
+
+#define FL_CELL         96      // as botlib_demonav.c files them
+#define FL_HASH         65536
+#define FL_START_XY     64      // a piece is the bot's if it starts this near
+#define FL_START_Z      32
+#define FL_RETRY        5       // frames (1/10 s) to wait when none is
+#define FL_RETRY_LOST   20      // ...or after losing one
+#define FL_NEAR_XY      160     // stood about, or backing off: a piece starting this near will do, walked to
+#define FL_NEAR_Z       40
+#define FL_SLOW         5       // frames stood about before that
+#define FL_HOLD_MAX     50      // frames stood about before the next piece must go somewhere
+#define FL_HOLD_GO      128     // ...this far at least
+
+static struct {
+	int     run;            // -1 none
+	int     t0;             // level.framenum of LIGHTS, or of a piece's start
+	int     lost;
+	int     round_tried;    // the LIGHTS frame of the round it last chose in
+	int     retry_at;       // no piece of the flows before this frame
+	int     slow;           // frames running it has stood about (under 50 u/s, nobody in sight)
+	qboolean approach;      // on its way to the start of a piece a little off
+	int     approach_until;
+	int     plan[8];        // a chain of pieces to play (a flank), and where in it
+	int     plan_n, plan_i;
+	edict_t *plan_enemy;
+	vec3_t  plan_look;      // his place when the plan was made: the last piece looks there
+	int     plan_until;
+} op_bot[MAX_CLIENTS + 1];
+
+static int op_taken_at[OP_MAX_RUNS];
+static int op_pulse_at[MAX_CLIENTS + 1];
+
+static void OP_Free(void)
+{
+	for (int i = 0; i < op.count; i++)
+		free(op.runs[i].f);
+	free(op.runs);
+	free(op.cell_key);
+	free(op.cell_head);
+	free(op.next);
+	op.runs = NULL;
+	op.cell_key = op.cell_head = op.next = NULL;
+	op.count = op.nopen = 0;
+}
+
+static int fl_key(float x, float y, float z)
+{
+	int cx = (int)floorf(x / FL_CELL) & 1023, cy = (int)floorf(y / FL_CELL) & 1023, cz = (int)floorf(z / FL_CELL) & 1023;
+	return (cx << 20) | (cy << 10) | cz;
+}
+
+static int fl_slot(int key, qboolean add)
+{
+	unsigned h = ((unsigned)key * 2654435761u) & (FL_HASH - 1);
+	for (int i = 0; i < FL_HASH; i++, h = (h + 1) & (FL_HASH - 1)) {
+		if (op.cell_key[h] == key)
+			return h;
+		if (op.cell_key[h] == -1) {
+			if (!add)
+				return -1;
+			op.cell_key[h] = key;
+			return h;
+		}
+	}
+	return -1;
+}
+
+// bots/nav/<map>.flows: the players' movement in 3 s pieces, filed by where
+// each starts
+static void FL_Load(const char *dir)
+{
+	char path[MAX_OSPATH];
+	int head[3];
+
+	Q_snprintf(path, sizeof(path), "%s/%s.flows", dir, level.mapname);
+	FILE *f = fopen(path, "rb");
+	if (!f)
+		return;
+	if (fread(head, sizeof(head), 1, f) != 1 || head[0] != 0x31574c46 || head[1] <= 0 || head[1] > 1000000 || head[2] < 2 || head[2] > 600) {
+		fclose(f);
+		return;
+	}
+	int n = head[1], frames = head[2];
+	op_run_t *runs = realloc(op.runs, sizeof(*runs) * (op.count + n));
+	if (!runs) {
+		fclose(f);
+		return;
+	}
+	op.runs = runs;
+	op.cell_key = malloc(sizeof(int) * FL_HASH);
+	op.cell_head = malloc(sizeof(int) * FL_HASH);
+	op.next = malloc(sizeof(int) * (op.count + n));
+	if (!op.cell_key || !op.cell_head || !op.next) {
+		fclose(f);
+		return;
+	}
+	for (int i = 0; i < FL_HASH; i++)
+		op.cell_key[i] = op.cell_head[i] = -1;
+	int got = 0;
+	for (int i = 0; i < n; i++) {
+		op_frame_t *fr = malloc(sizeof(*fr) * frames);
+		if (!fr)
+			break;
+		qboolean bad = false;
+		for (int k = 0; k < frames && !bad; k++) {
+			short v[5];
+			if (fread(v, sizeof(v), 1, f) != 1 || fread(&fr[k].flags, 1, 1, f) != 1) {
+				bad = true;
+				break;
+			}
+			fr[k].o[0] = v[0];
+			fr[k].o[1] = v[1];
+			fr[k].o[2] = v[2];
+			fr[k].yaw = v[3];
+			fr[k].pitch = v[4];
+		}
+		if (bad) {
+			free(fr);
+			break;
+		}
+		int idx = op.count;
+		op.runs[idx].n = frames;
+		op.runs[idx].f = fr;
+		int h = fl_slot(fl_key(fr[0].o[0], fr[0].o[1], fr[0].o[2]), true);
+		if (h < 0) {
+			free(fr);
+			continue;
+		}
+		op.next[idx] = op.cell_head[h];
+		op.cell_head[h] = idx;
+		op.count++;
+		got++;
+	}
+	fclose(f);
+	gi.dprintf("%s: %d pieces of the players' movement for %s\n", __func__, got, level.mapname);
+}
+
+static void OP_Load(void)
+{
+	char path[MAX_OSPATH];
+	cvar_t *botdir = gi.cvar("botdir", "bots", 0);
+	cvar_t *game = gi.cvar("game", "action", 0);
+	FILE *f;
+
+	if (op.loaded && !strcmp(op.map, level.mapname))
+		return;
+	OP_Free();
+	Q_strlcpy(op.map, level.mapname, sizeof(op.map));
+	op.loaded = true;
+	for (int i = 0; i <= MAX_CLIENTS; i++)
+		op_bot[i].run = -1;
+	memset(op_taken_at, 0, sizeof(op_taken_at));
+
+	Q_snprintf(path, sizeof(path), "./%s/%s/nav/%s.openings", *game->string ? game->string : "action", botdir->string, level.mapname);
+	if (!(f = fopen(path, "r")))
+		return;
+	if (!(op.runs = calloc(OP_MAX_RUNS, sizeof(*op.runs)))) {
+		fclose(f);
+		return;
+	}
+
+	size_t cap = 1 << 16;
+	char *line = malloc(cap);
+	while (line && op.count < OP_MAX_RUNS) {
+		// a line is long: read it whole
+		size_t len = 0;
+		int c;
+		while ((c = fgetc(f)) != EOF && c != '\n') {
+			if (len + 1 >= cap) {
+				char *bigger = realloc(line, cap * 2);
+				if (!bigger)
+					break;
+				line = bigger;
+				cap *= 2;
+			}
+			line[len++] = (char)c;
+		}
+		line[len] = 0;
+		if (c == EOF && !len)
+			break;
+		if (line[0] == '/' || !line[0])
+			continue;
+
+		char *p = line, *e;
+		long n = strtol(p, &e, 10);
+		if (e == p || n < 2 || n > 1000)
+			continue;
+		p = e;
+		op_frame_t *fr = malloc(sizeof(*fr) * n);
+		if (!fr)
+			break;
+		qboolean bad = false;
+		for (int k = 0; k < n && !bad; k++) {
+			long v[6];
+			for (int j = 0; j < 6; j++) {
+				v[j] = strtol(p, &e, 10);
+				if (e == p) {
+					bad = true;
+					break;
+				}
+				p = e;
+			}
+			if (bad)
+				break;
+			fr[k].o[0] = v[0];
+			fr[k].o[1] = v[1];
+			fr[k].o[2] = v[2];
+			fr[k].yaw = v[3];
+			fr[k].pitch = v[4];
+			fr[k].flags = v[5];
+		}
+		if (bad) {
+			free(fr);
+			continue;
+		}
+		op.runs[op.count].n = n;
+		op.runs[op.count].f = fr;
+		op.count++;
+	}
+	free(line);
+	fclose(f);
+	gi.dprintf("%s: %d openings for %s\n", __func__, op.count, level.mapname);
+}
+
+/*
+ * The players' movement in fights (botlib_demonav.c writes it): 3 s pieces,
+ * each frame's velocity along his aim, to its right and up. A bot in a
+ * fight plays one against its own aim - botlib aims and fires, the feet
+ * are a player's. Picked by the weapon in hand and the range, and only
+ * where the bot has the room for it.
+ */
+static int op_time(int t0);
+
+#define FG_FRAMES       30
+#define FG_CHECK        10      // frames ahead the room is checked for
+#define FG_TRIES        12
+
+typedef struct {
+	byte    weapon, range;
+	short   v[FG_FRAMES][3];
+	byte    flags[FG_FRAMES];
+} fg_piece_t;
+
+static struct {
+	fg_piece_t *p;
+	int     n;
+	int     *by[256][3];    // pieces per weapon and range
+	int     nby[256][3];
+} fg;
+
+static struct {
+	int     piece;          // -1: none
+	int     t0;
+	int     check_at;
+	int     pulse_at;
+} fg_bot[MAX_CLIENTS + 1];
+
+static void FG_Load(const char *dir)
+{
+	char path[MAX_OSPATH * 2];
+	for (int w = 0; w < 256; w++)
+		for (int r = 0; r < 3; r++) {
+			free(fg.by[w][r]);
+			fg.by[w][r] = NULL;
+			fg.nby[w][r] = 0;
+		}
+	free(fg.p);
+	fg.p = NULL;
+	fg.n = 0;
+	for (int i = 0; i <= MAX_CLIENTS; i++)
+		fg_bot[i].piece = -1;
+
+	Q_snprintf(path, sizeof(path), "%s/%s.fights", dir, level.mapname);
+	FILE *f = fopen(path, "rb");
+	if (!f)
+		return;
+	int head[3];
+	if (fread(head, sizeof(head), 1, f) != 1 || head[0] != 0x31544746 || head[2] != FG_FRAMES || head[1] <= 0 || head[1] > 1000000) {
+		fclose(f);
+		return;
+	}
+	fg.p = malloc(sizeof(*fg.p) * head[1]);
+	for (int i = 0; fg.p && i < head[1]; i++) {
+		fg_piece_t *pc = &fg.p[fg.n];
+		if (fread(&pc->weapon, 1, 1, f) != 1 || fread(&pc->range, 1, 1, f) != 1 || fread(pc->v, sizeof(pc->v), 1, f) != 1 ||
+			fread(pc->flags, sizeof(pc->flags), 1, f) != 1)
+			break;
+		if (pc->range < 3) {
+			fg.nby[pc->weapon][pc->range]++;
+			fg.n++;
+		}
+	}
+	fclose(f);
+	for (int w = 0; w < 256; w++)
+		for (int r = 0; r < 3; r++)
+			if (fg.nby[w][r]) {
+				fg.by[w][r] = malloc(sizeof(int) * fg.nby[w][r]);
+				fg.nby[w][r] = 0;
+			}
+	for (int i = 0; i < fg.n; i++) {
+		int w = fg.p[i].weapon, r = fg.p[i].range;
+		if (fg.by[w][r])
+			fg.by[w][r][fg.nby[w][r]++] = i;
+	}
+	gi.dprintf("bot fights: %d pieces of the players' fighting\n", fg.n);
+}
+
+// the piece's velocity at frame k against an aim of yaw
+static void fg_vel(const fg_piece_t *pc, int k, float yaw, vec3_t v)
+{
+	float a = DEG2RAD(yaw), fx = cosf(a), fy = sinf(a);
+	// forward (fx, fy), right (fy, -fx)
+	v[0] = pc->v[k][0] * fx + pc->v[k][1] * fy;
+	v[1] = pc->v[k][0] * fy - pc->v[k][1] * fx;
+	v[2] = pc->v[k][2];
+}
+
+// is there the room for frames t.. of the piece from here: the hull goes
+// where his did, with floor under it where he was on the ground
+static qboolean fg_room(edict_t *self, const fg_piece_t *pc, int t, float yaw)
+{
+	vec3_t at, v, to, down;
+	VectorCopy(self->s.origin, at);
+	for (int k = t; k < FG_FRAMES && k < t + FG_CHECK; k++) {
+		fg_vel(pc, k, yaw, v);
+		v[2] = 0;
+		VectorMA(at, 0.1f, v, to);
+		trace_t tr = gi.trace(at, self->mins, self->maxs, to, self, MASK_PLAYERSOLID);
+		if (tr.startsolid)
+			return false;
+		if (tr.fraction < 1) {
+			// a step up, as the movement takes it
+			vec3_t up = { at[0], at[1], at[2] + STEPSIZE }, to2 = { to[0], to[1], to[2] + STEPSIZE };
+			trace_t t2 = gi.trace(up, self->mins, self->maxs, to2, self, MASK_PLAYERSOLID);
+			if (t2.fraction < 1 || t2.startsolid)
+				return false;
+			VectorCopy(t2.endpos, to);
+		}
+		if (pc->flags[k] & OPF_GROUND) {
+			VectorSet(down, to[0], to[1], to[2] - 2 * STEPSIZE - 8);
+			trace_t t3 = gi.trace(to, self->mins, self->maxs, down, self, MASK_PLAYERSOLID);
+			if (t3.fraction == 1)
+				return false;   // he had floor there, the bot would not
+			VectorCopy(t3.endpos, to);
+		}
+		VectorCopy(to, at);
+	}
+	return true;
+}
+
+static int fg_weapon(edict_t *self)
+{
+	return self->s.modelindex2 == 255 ? (self->s.skinnum >> 8) & 255 : 0;
+}
+
+static int fg_choose(edict_t *self, float yaw)
+{
+	int w = fg_weapon(self);
+	float d = self->enemy ? Distance(self->s.origin, self->enemy->s.origin) : 500;
+	int range = d < 300 ? 0 : d < 800 ? 1 : 2;
+	// his weapon at his range, then his weapon at any, then any weapon at the range
+	for (int pass = 0; pass < 3; pass++) {
+		int tries = 0;
+		for (int t = 0; t < FG_TRIES; t++) {
+			int ww = w, rr = range;
+			if (pass == 1)
+				rr = rand() % 3;
+			else if (pass == 2) {
+				int start = rand() % 256;
+				ww = -1;
+				for (int j = 0; j < 256; j++)
+					if (fg.nby[(start + j) % 256][range]) {
+						ww = (start + j) % 256;
+						break;
+					}
+				if (ww < 0)
+					break;
+			}
+			if (!fg.nby[ww][rr])
+				continue;
+			tries++;
+			int pick = fg.by[ww][rr][rand() % fg.nby[ww][rr]];
+			// starting as the bot is: on the ground or not
+			if (!(fg.p[pick].flags[0] & OPF_GROUND) != !self->groundentity)
+				continue;
+			if (fg_room(self, &fg.p[pick], 0, yaw))
+				return pick;
+		}
+		(void)tries;
+	}
+	return -1;
+}
+
+// In a fight, with botlib aiming: the feet a player's. false: no piece fits
+qboolean BOTLIB_FightRun(edict_t *self, bot_input_t *bi, usercmd_t *ucmd)
+{
+	static cvar_t *bot_fightmoves;
+	int me = self - g_edicts;
+	if (!bot_fightmoves)
+		bot_fightmoves = gi.cvar("bot_fightmoves", "1", 0);
+	if (me < 1 || me > MAX_CLIENTS || bot_fightmoves->value <= 0 || !fg.n || self->waterlevel > 1 || self->client->leg_damage)
+		return false;
+	float yaw = bi->viewangles[YAW];
+	int t = fg_bot[me].piece >= 0 ? op_time(fg_bot[me].t0) : 0;
+	if (fg_bot[me].piece >= 0 && (t + 1 >= FG_FRAMES ||
+		(level.framenum >= fg_bot[me].check_at && !fg_room(self, &fg.p[fg_bot[me].piece], t, yaw))))
+		fg_bot[me].piece = -1;
+	if (fg_bot[me].piece < 0) {
+		fg_bot[me].piece = fg_choose(self, yaw);
+		if (getenv("DN_SEE"))   // SEE temporary
+			gi.dprintf("FIGHTP %d c%d w%d %s %d\n", (int)level.framenum, me, fg_weapon(self), fg_bot[me].piece >= 0 ? "piece" : "none", fg_bot[me].piece);
+		if (fg_bot[me].piece < 0)
+			return false;
+		fg_bot[me].t0 = level.framenum;
+		t = 0;
+	}
+	if (level.framenum >= fg_bot[me].check_at)
+		fg_bot[me].check_at = level.framenum + HZ / 2;
+	const fg_piece_t *pc = &fg.p[fg_bot[me].piece];
+	int k = t + 1 < FG_FRAMES ? t + 1 : t;
+	vec3_t vd, v = { self->velocity[0], self->velocity[1], 0 }, wish;
+	fg_vel(pc, t, yaw, vd);
+	vd[2] = 0;
+	float keys = BOTLIB_BestPush(v, vd, self->groundentity != NULL, wish);
+	ucmd->upmove = 0;
+	if (self->groundentity && (pc->flags[t] & OPF_GROUND) && !(pc->flags[k] & OPF_GROUND) && pc->v[t][2] > 50)
+		ucmd->upmove = SPEED_RUN;       // he jumped
+	else if (pc->flags[k] & OPF_CROUCH)
+		ucmd->upmove = -SPEED_RUN;
+	vec3_t angles = { 0, yaw, 0 }, forward, right;
+	AngleVectors(angles, forward, right, NULL);
+	ucmd->forwardmove = keys * DotProduct(wish, forward);
+	ucmd->sidemove = keys * DotProduct(wish, right);
+	return true;
+}
+
+void BOTLIB_FightDone(edict_t *self)
+{
+	int me = self - g_edicts;
+	if (me >= 1 && me <= MAX_CLIENTS)
+		fg_bot[me].piece = -1;
+}
+
+static void OP_LoadAll(void)
+{
+	char dir[MAX_OSPATH];
+	cvar_t *botdir = gi.cvar("botdir", "bots", 0);
+	cvar_t *game = gi.cvar("game", "action", 0);
+
+	if (op.loaded && !strcmp(op.map, level.mapname))
+		return;
+	OP_Load();
+	op.nopen = op.count;
+	Q_snprintf(dir, sizeof(dir), "./%s/%s/nav", *game->string ? game->string : "action", botdir->string);
+	FL_Load(dir);
+	FG_Load(dir);
+}
+
+static void op_origin(const op_frame_t *f, vec3_t o)
+{
+	VectorSet(o, f->o[0], f->o[1], f->o[2]);
+}
+
+// frames of 1/10 s since this round's LIGHTS
+static int op_time(int t0)
+{
+	return (level.framenum - t0) * 10 / HZ;
+}
+
+static void pl_end(edict_t *self, int me, const char *why);
+
+static void op_let_go(edict_t *self, int me, const char *why)
+{
+	if (getenv("DN_OP"))    // OP temporary
+		gi.dprintf("OPEND %d c%d run %d t %d of %d why %s flow %d\n", (int)level.framenum, me, op_bot[me].run, op_time(op_bot[me].t0), op.runs[op_bot[me].run].n, why, op_bot[me].run >= op.nopen);
+	qboolean was_flow = op_bot[me].run >= op.nopen;
+	pl_end(self, me, why);
+	op_bot[me].run = -1;
+	op_bot[me].lost = 0;
+	op_bot[me].retry_at = level.framenum + (was_flow ? FL_RETRY_LOST : FL_RETRY) * HZ / 10;
+	// a fresh path from where it is now
+	self->bot.state = BOT_MOVE_STATE_NAV;
+	self->bot.goal_node = INVALID;
+	self->bot.node_list_count = 0;
+}
+
+// In the countdown, on a spawn a player left from: take one of his runs
+static void op_choose(edict_t *self, int me)
+{
+	static cvar_t *bot_openings;
+	if (!bot_openings)
+		bot_openings = gi.cvar("bot_openings", "1", 0);
+
+	int since = 43 - lights_camera_action;     // frames since LIGHTS, as the routes count them
+	int t0 = level.framenum - since * HZ / 10;
+	if (op_bot[me].round_tried && abs(op_bot[me].round_tried - t0) < 2 * HZ)
+		return;             // chose (or not) this round already
+	op_bot[me].round_tried = t0;
+	if (bot_openings->value <= 0 || random() >= bot_openings->value)
+		return;
+
+	OP_LoadAll();
+	if (!op.nopen)
+		return;
+
+	static int cand[OP_MAX_RUNS];
+	int nc = 0;
+	for (int i = 0; i < op.nopen && i < OP_MAX_RUNS; i++) {
+		const op_frame_t *f0 = &op.runs[i].f[0];
+		if (fabsf(f0->o[0] - self->s.origin[0]) > OP_START_XY || fabsf(f0->o[1] - self->s.origin[1]) > OP_START_XY ||
+			fabsf(f0->o[2] - self->s.origin[2]) > OP_START_Z)
+			continue;
+		if (op.runs[i].n <= since + 2)
+			continue;
+		if (abs(op_taken_at[i] - t0) < 2 * HZ)
+			continue;       // a teammate on the same spot took this one
+		cand[nc++] = i;
+	}
+	if (!nc)
+		return;
+	int pick = cand[rand() % nc];
+	op_taken_at[pick] = t0;
+	op_bot[me].run = pick;
+	op_bot[me].t0 = t0;
+	op_bot[me].lost = 0;
+}
+
+// may a body walk straight from here to there
+static qboolean fl_walkable(edict_t *self, const vec3_t to)
+{
+	static const vec3_t mins = { -16, -16, -24 + STEPSIZE }, maxs = { 16, 16, 32 };
+	trace_t tr = gi.trace(self->s.origin, (float *)mins, (float *)maxs, to, self, MASK_PLAYERSOLID);
+	return tr.fraction == 1 && !tr.startsolid;
+}
+
+// In the round, on the ground with nobody in sight: a piece of the players'
+// movement that starts where the bot is, going about the way it is going.
+// Stood about (or backing off from someone) a piece starting a little off
+// will do as well, in any heading: it walks to it first.
+static qboolean fl_choose(edict_t *self, int me)
+{
+	static cvar_t *bot_flows;
+	if (!bot_flows)
+		bot_flows = gi.cvar("bot_flows", "1", 0);
+	if (bot_flows->value <= 0 || !op.cell_key || op.count <= op.nopen)
+		return false;
+	if (!team_round_going || lights_camera_action > 0 || !self->groundentity || self->bot.see_enemies ||
+		BOTLIB_MoveBusy(self) || op_bot[me].retry_at > level.framenum) {
+		if (getenv("DN_OP") && op_bot[me].slow >= FL_SLOW && op_bot[me].slow % 10 == 0)   // OP temporary
+			gi.dprintf("FLNO %d c%d %s\n", (int)level.framenum, me, !team_round_going ? "noround" : lights_camera_action > 0 ? "lca" : !self->groundentity ? "air" :
+				self->bot.see_enemies ? "enemy" : BOTLIB_MoveBusy(self) ? "move" : "retry");
+		return false;
+	}
+
+	vec3_t v = { self->velocity[0], self->velocity[1], 0 };
+	float speed = VectorLength(v);
+	vec3_t flee;
+	qboolean fleeing = BOTLIB_FleeFrom(self, flee);
+	qboolean stood = op_bot[me].slow >= FL_SLOW;
+	qboolean must_go = op_bot[me].slow >= FL_HOLD_MAX;
+	static int cand[1024], near[1024];
+	static float near_d[1024];
+	int nc = 0, nn = 0;
+	for (int dx = -2; dx <= 2; dx++)
+		for (int dy = -2; dy <= 2; dy++)
+			for (int dz = -1; dz <= 1; dz++) {
+				int h = fl_slot(fl_key(self->s.origin[0] + dx * FL_CELL, self->s.origin[1] + dy * FL_CELL, self->s.origin[2] + dz * FL_CELL), false);
+				if (h < 0)
+					continue;
+				for (int i = op.cell_head[h]; i >= 0 && nc < 1024 && nn < 1024; i = op.next[i]) {
+					const op_frame_t *f = op.runs[i].f;
+					const op_frame_t *fe = &f[op.runs[i].n - 1];
+					float ax = fabsf(f[0].o[0] - self->s.origin[0]), ay = fabsf(f[0].o[1] - self->s.origin[1]), az = fabsf(f[0].o[2] - self->s.origin[2]);
+					if (ax > FL_NEAR_XY || ay > FL_NEAR_XY || az > FL_NEAR_Z)
+						continue;
+					vec3_t a0 = { f[0].o[0], f[0].o[1], f[0].o[2] }, a1 = { fe->o[0], fe->o[1], fe->o[2] };
+					if (must_go && Distance(a0, a1) < FL_HOLD_GO)
+						continue;       // stood long enough: somewhere else now
+					if (fleeing && Distance(a1, flee) < Distance(a0, flee) + 128)
+						continue;       // going away from the one it let be
+					qboolean here = ax <= FL_START_XY && ay <= FL_START_XY && az <= FL_START_Z;
+					// his velocity as the piece starts, against the bot's
+					vec3_t pv = { (f[1].o[0] - f[0].o[0]) * 10.0f, (f[1].o[1] - f[0].o[1]) * 10.0f, 0 };
+					float ps = VectorLength(pv);
+					qboolean heading = fleeing || (speed > 150 ? (ps >= 100 && DotProduct(pv, v) >= 0.5f * ps * speed) : ps <= 300);
+					if (here && heading)
+						cand[nc++] = i;
+					else if (stood || fleeing) {
+						near_d[nn] = Distance(a0, self->s.origin);
+						near[nn++] = i;
+					}
+				}
+			}
+	int pick = -1;
+	qboolean walk = false;
+	if (nc)
+		pick = cand[rand() % nc];
+	else if (nn) {
+		// the nearest few that can be walked to in a straight line
+		for (int tries = 0; tries < 6 && pick < 0; tries++) {
+			int best = -1;
+			for (int k = 0; k < nn; k++)
+				if (near[k] >= 0 && (best < 0 || near_d[k] < near_d[best]))
+					best = k;
+			if (best < 0)
+				break;
+			vec3_t a0;
+			op_origin(&op.runs[near[best]].f[0], a0);
+			if (fl_walkable(self, a0)) {
+				pick = near[best];
+				walk = true;
+			}
+			near[best] = -1;
+		}
+	}
+	if (pick < 0) {
+		if (getenv("DN_OP") && stood)   // OP temporary
+			gi.dprintf("FLNO %d c%d nopiece here %d near %d\n", (int)level.framenum, me, nc, nn);
+		op_bot[me].retry_at = level.framenum + FL_RETRY * HZ / 10;
+		return false;
+	}
+	op_bot[me].run = pick;
+	op_bot[me].t0 = level.framenum;
+	op_bot[me].lost = 0;
+	op_bot[me].approach = walk;
+	op_bot[me].approach_until = level.framenum + 2 * HZ;
+	return true;
+}
+
+/*
+ * Routes made of the players' own movement: a piece ends where others
+ * start, so the pieces are a graph, and a search over it finds a chain of
+ * them to a goal. A flank: a place that sees where the enemy was, from
+ * well round to his side (PL_FLANK_ANGLE off the line between them),
+ * PL_NEAR to PL_FAR from him, reached keeping out of his sight where it
+ * can - a piece ending in his view costs extra.
+ */
+#define PL_LINK_XY      64      // a piece follows another that ends this near its start
+#define PL_LINK_Z       32
+#define PL_MAX_EXPAND   1500
+#define PL_MAX_PIECES   6
+#define PL_NEAR         200
+#define PL_FAR          900
+#define PL_FLANK_ANGLE  60
+#define PL_SEEN_COST    2.0f    // pieces' worth, for one ending in his sight
+
+static float *pl_cost;
+static int *pl_parent, *pl_depth, *pl_stamp, pl_round;
+
+typedef struct { float c; int i; } pl_item_t;
+
+static void pl_push(pl_item_t *h, int *n, float c, int i)
+{
+	int k = (*n)++;
+	while (k > 0 && h[(k - 1) / 2].c > c) {
+		h[k] = h[(k - 1) / 2];
+		k = (k - 1) / 2;
+	}
+	h[k].c = c;
+	h[k].i = i;
+}
+
+static pl_item_t pl_pop(pl_item_t *h, int *n)
+{
+	pl_item_t top = h[0], last = h[--(*n)];
+	int k = 0;
+	for (;;) {
+		int c = 2 * k + 1;
+		if (c >= *n)
+			break;
+		if (c + 1 < *n && h[c + 1].c < h[c].c)
+			c++;
+		if (h[c].c >= last.c)
+			break;
+		h[k] = h[c];
+		k = c;
+	}
+	h[k] = last;
+	return top;
+}
+
+static qboolean pl_sees(const vec3_t from, const vec3_t to)
+{
+	vec3_t a, b;
+	VectorCopy(from, a);
+	VectorCopy(to, b);
+	a[2] += 22;
+	b[2] += 22;
+	trace_t tr = gi.trace(a, NULL, NULL, b, NULL, MASK_SOLID);
+	return tr.fraction == 1;
+}
+
+qboolean BOTLIB_PlanFlank(edict_t *self, edict_t *enemy)
+{
+	int me = self - g_edicts;
+	if (me < 1 || me > MAX_CLIENTS || !op.cell_key || op.count <= op.nopen || !enemy)
+		return false;
+	if (!pl_cost) {
+		pl_cost = malloc(sizeof(float) * op.count);
+		pl_parent = malloc(sizeof(int) * op.count);
+		pl_depth = malloc(sizeof(int) * op.count);
+		pl_stamp = calloc(op.count, sizeof(int));
+		if (!pl_cost || !pl_parent || !pl_depth || !pl_stamp)
+			return false;
+	}
+	pl_round++;
+
+	vec3_t e, side;
+	VectorCopy(enemy->s.origin, e);
+	VectorSubtract(self->s.origin, e, side);
+	side[2] = 0;
+	VectorNormalize(side);
+	float cos_flank = cosf(DEG2RAD(PL_FLANK_ANGLE));
+
+	static pl_item_t heap[PL_MAX_EXPAND * 8];
+	int hn = 0;
+	// first pieces: those starting near the bot, walked to in a straight line
+	for (int dx = -1; dx <= 1; dx++)
+		for (int dy = -1; dy <= 1; dy++)
+			for (int dz = -1; dz <= 1; dz++) {
+				int h = fl_slot(fl_key(self->s.origin[0] + dx * FL_CELL, self->s.origin[1] + dy * FL_CELL, self->s.origin[2] + dz * FL_CELL), false);
+				for (int i = h >= 0 ? op.cell_head[h] : -1; i >= 0; i = op.next[i]) {
+					vec3_t a0;
+					op_origin(&op.runs[i].f[0], a0);
+					if (fabsf(a0[0] - self->s.origin[0]) > FL_START_XY * 1.5f || fabsf(a0[1] - self->s.origin[1]) > FL_START_XY * 1.5f ||
+						fabsf(a0[2] - self->s.origin[2]) > FL_NEAR_Z)
+						continue;
+					if (hn >= (int)q_countof(heap) - 1)
+						break;
+					pl_stamp[i] = pl_round;
+					pl_cost[i] = 1;
+					pl_parent[i] = -1;
+					pl_depth[i] = 1;
+					pl_push(heap, &hn, 1, i);
+				}
+			}
+
+	int goal = -1, expanded = 0;
+	while (hn && expanded < PL_MAX_EXPAND) {
+		pl_item_t it = pl_pop(heap, &hn);
+		int a = it.i;
+		if (it.c > pl_cost[a])
+			continue;
+		expanded++;
+		const op_run_t *r = &op.runs[a];
+		vec3_t end, d;
+		op_origin(&r->f[r->n - 1], end);
+		VectorSubtract(end, e, d);
+		float dz = d[2];
+		d[2] = 0;
+		float dist = VectorNormalize(d);
+		if (dist >= PL_NEAR && dist <= PL_FAR && fabsf(dz) < 200 && DotProduct(d, side) <= cos_flank && pl_sees(end, e)) {
+			goal = a;
+			break;
+		}
+		if (pl_depth[a] >= PL_MAX_PIECES)
+			continue;
+		// the pieces that start where this one ends
+		for (int dx = -1; dx <= 1; dx++)
+			for (int dy = -1; dy <= 1; dy++) {
+				int h = fl_slot(fl_key(end[0] + dx * FL_CELL, end[1] + dy * FL_CELL, end[2]), false);
+				for (int b = h >= 0 ? op.cell_head[h] : -1; b >= 0; b = op.next[b]) {
+					const op_frame_t *s0 = &op.runs[b].f[0];
+					if (fabsf(s0->o[0] - end[0]) > PL_LINK_XY || fabsf(s0->o[1] - end[1]) > PL_LINK_XY || fabsf(s0->o[2] - end[2]) > PL_LINK_Z)
+						continue;
+					vec3_t bend;
+					op_origin(&op.runs[b].f[op.runs[b].n - 1], bend);
+					float c = it.c + 1 + (pl_sees(bend, e) ? PL_SEEN_COST : 0);
+					if (pl_stamp[b] == pl_round && pl_cost[b] <= c)
+						continue;
+					if (hn >= (int)q_countof(heap) - 1)
+						continue;
+					pl_stamp[b] = pl_round;
+					pl_cost[b] = c;
+					pl_parent[b] = a;
+					pl_depth[b] = pl_depth[a] + 1;
+					pl_push(heap, &hn, c, b);
+				}
+			}
+	}
+	if (goal < 0) {
+		if (getenv("DN_SEE"))   // SEE temporary
+			gi.dprintf("FLANK c%d none (%d expanded)\n", me, expanded);
+		return false;
+	}
+	int chain[PL_MAX_PIECES + 1], n = 0;
+	for (int a = goal; a >= 0 && n <= PL_MAX_PIECES; a = pl_parent[a])
+		chain[n++] = a;
+	op_bot[me].plan_n = 0;
+	for (int k = n - 1; k >= 0; k--)
+		op_bot[me].plan[op_bot[me].plan_n++] = chain[k];
+	op_bot[me].plan_i = 0;
+	op_bot[me].plan_enemy = enemy;
+	VectorCopy(e, op_bot[me].plan_look);
+	op_bot[me].plan_until = level.framenum + (n * 4 + 3) * HZ;
+	// start it: the first piece, walked to if a little off
+	vec3_t a0;
+	op_origin(&op.runs[op_bot[me].plan[0]].f[0], a0);
+	op_bot[me].run = op_bot[me].plan[0];
+	op_bot[me].t0 = level.framenum;
+	op_bot[me].lost = 0;
+	op_bot[me].approach = fabsf(a0[0] - self->s.origin[0]) > FL_START_XY / 2 || fabsf(a0[1] - self->s.origin[1]) > FL_START_XY / 2;
+	op_bot[me].approach_until = level.framenum + 2 * HZ;
+	if (getenv("DN_SEE"))   // SEE temporary
+		gi.dprintf("FLANK c%d %d pieces (%d expanded) to %d %d %d\n", me, n, expanded, op.runs[goal].f[op.runs[goal].n - 1].o[0], op.runs[goal].f[op.runs[goal].n - 1].o[1], op.runs[goal].f[op.runs[goal].n - 1].o[2]);
+	return true;
+}
+
+static void pl_end(edict_t *self, int me, const char *why)
+{
+	if (!op_bot[me].plan_n)
+		return;
+	if (getenv("DN_SEE"))   // SEE temporary
+		gi.dprintf("FLANKEND %d c%d %s at piece %d of %d\n", (int)level.framenum, me, why, op_bot[me].plan_i + 1, op_bot[me].plan_n);
+	if (op_bot[me].plan_enemy)
+		BOTLIB_SenseClearAvoid(self, op_bot[me].plan_enemy);
+	op_bot[me].plan_n = 0;
+	op_bot[me].plan_enemy = NULL;
+}
+
+// Is a bot playing an opening back this frame?
+static qboolean op_active(edict_t *self, int me);
+
+// once a frame: asked from the think and from the input
+qboolean BOTLIB_OpeningActive(edict_t *self)
+{
+	static int asked_at[MAX_CLIENTS + 1];
+	static qboolean answer[MAX_CLIENTS + 1];
+	int me = self - g_edicts;
+
+	if (me < 1 || me > MAX_CLIENTS)
+		return false;
+	if (asked_at[me] != level.framenum + 1) {
+		asked_at[me] = level.framenum + 1;
+		answer[me] = op_active(self, me);
+	}
+	return answer[me];
+}
+
+static qboolean op_active(edict_t *self, int me)
+{
+
+	if (!teamplay->value)
+		return false;
+	if (strcmp(op.map, level.mapname)) {
+		op.loaded = false;
+		OP_LoadAll();
+	}
+	if (self->health <= 0 || self->solid == SOLID_NOT) {
+		op_bot[me].run = -1;
+		op_bot[me].slow = 0;
+		return false;
+	}
+	if (self->velocity[0] * self->velocity[0] + self->velocity[1] * self->velocity[1] < 50 * 50 && !self->bot.see_enemies)
+		op_bot[me].slow++;
+	else
+		op_bot[me].slow = 0;
+	if (op_bot[me].run < 0) {
+		if (lights_camera_action > 0)
+			op_choose(self, me);
+		else
+			fl_choose(self, me);
+		if (op_bot[me].run < 0)
+			return false;
+	}
+
+	const op_run_t *r = &op.runs[op_bot[me].run];
+	if (op_bot[me].approach) {
+		// walking to the piece's start: there, it begins; held up, given up
+		vec3_t a0;
+		op_origin(&r->f[0], a0);
+		if (self->bot.see_enemies || level.framenum > op_bot[me].approach_until) {
+			op_let_go(self, me, self->bot.see_enemies ? "enemy" : "approach");
+			return false;
+		}
+		if (fabsf(a0[0] - self->s.origin[0]) <= FL_START_XY / 2 && fabsf(a0[1] - self->s.origin[1]) <= FL_START_XY / 2) {
+			op_bot[me].approach = false;
+			op_bot[me].t0 = level.framenum;
+		} else
+			return true;
+	}
+	int t = op_time(op_bot[me].t0);
+	if (t + 1 >= r->n && op_bot[me].run >= op.nopen && !self->bot.see_enemies) {
+		// a piece played out: the next from where it is now, or the bot
+		// library's way on
+		op_bot[me].run = -1;
+		op_bot[me].retry_at = 0;
+		if (op_bot[me].plan_n && ++op_bot[me].plan_i < op_bot[me].plan_n && level.framenum < op_bot[me].plan_until) {
+			// the plan's next piece
+			int nx = op_bot[me].plan[op_bot[me].plan_i];
+			vec3_t a0;
+			op_origin(&op.runs[nx].f[0], a0);
+			op_bot[me].run = nx;
+			op_bot[me].t0 = level.framenum;
+			op_bot[me].lost = 0;
+			op_bot[me].approach = fabsf(a0[0] - self->s.origin[0]) > FL_START_XY / 2 || fabsf(a0[1] - self->s.origin[1]) > FL_START_XY / 2;
+			op_bot[me].approach_until = level.framenum + 2 * HZ;
+			return true;
+		}
+		if (op_bot[me].plan_n)
+			pl_end(self, me, op_bot[me].plan_i >= op_bot[me].plan_n ? "there" : "late");
+		if (!fl_choose(self, me)) {
+			op_bot[me].run = op.nopen;      // for the let-go's note
+			op_let_go(self, me, "end");
+			op_bot[me].retry_at = level.framenum + FL_RETRY * HZ / 10;
+			return false;
+		}
+		r = &op.runs[op_bot[me].run];
+		t = 0;
+	}
+	if (t < 0 || t + 1 >= r->n || self->bot.see_enemies) {
+		op_let_go(self, me, t + 1 >= r->n ? "end" : "enemy");
+		return false;
+	}
+	vec3_t at;
+	op_origin(&r->f[t], at);
+	float off = Distance(at, self->s.origin);
+	if (getenv("DN_OP"))    // OP temporary
+		gi.dprintf("OPF %d c%d run %d t %d off %.0f gnd %d rgnd %d speed %.0f\n", (int)level.framenum, me, op_bot[me].run, t, off, self->groundentity != NULL, r->f[t].flags & 1, VectorLength(tv(self->velocity[0], self->velocity[1], 0)));
+	if (off > OP_GONE) {
+		op_let_go(self, me, "gone");
+		return false;
+	}
+	op_bot[me].lost = off > OP_LOST ? op_bot[me].lost + 1 : 0;
+	if (op_bot[me].lost >= OP_LOST_FRAMES) {
+		op_let_go(self, me, "lost");
+		return false;
+	}
+	return true;
+}
+
+// The way to push (and how hard) whose velocity at the end of the frame is
+// nearest vd: the player movement stepped as the frame's commands are -
+// on the ground friction, then 3000 u/s^2 toward the keys up to their
+// speed; in the air 300 u/s^2, none past 300 along the keys. Strafing at
+// the angle that gains most, in the air or on the ground (where at a
+// fine enough step it beats the friction - players run 370 that way),
+// falls out of it.
+float BOTLIB_BestPush(const vec3_t v, const vec3_t vd, qboolean ground, vec3_t wish)
+{
+	cvar_t *subs = gi.cvar("bot_substeps", "8", 0);
+	int steps = subs->value >= 1 ? (int)subs->value : 1;
+	float dt = 1.0f / HZ / steps;
+	float best = 1e18f, keys = 0;
+	float want = sqrtf(vd[0] * vd[0] + vd[1] * vd[1]);
+	float mags[2] = { 300, want < 300 ? want : 300 };
+
+	VectorClear(wish);
+	for (int m = 0; m < (ground && want < 300 ? 2 : 1); m++) {
+		for (int a = -1; a < 144; a++) {
+			vec3_t w = { 0, 0, 0 }, nv;
+			if (a >= 0)
+				VectorSet(w, cosf(DEG2RAD(a * 2.5f)), sinf(DEG2RAD(a * 2.5f)), 0);
+			float wishspeed = a >= 0 ? mags[m] : 0;
+			VectorSet(nv, v[0], v[1], 0);
+			for (int st = 0; st < steps; st++) {
+				if (ground) {
+					float sp = sqrtf(nv[0] * nv[0] + nv[1] * nv[1]);
+					if (sp > 0) {
+						float drop = (sp < 100 ? 100 : sp) * 6 * dt;
+						float ns = sp - drop;
+						if (ns < 0)
+							ns = 0;
+						VectorScale(nv, ns / sp, nv);
+					}
+				}
+				if (a < 0)
+					continue;
+				float add = wishspeed - DotProduct(nv, w);
+				if (add <= 0)
+					continue;
+				float acc = (ground ? 10 : 1) * dt * wishspeed;
+				if (acc > add)
+					acc = add;
+				VectorMA(nv, acc, w, nv);
+			}
+			float d = (nv[0] - vd[0]) * (nv[0] - vd[0]) + (nv[1] - vd[1]) * (nv[1] - vd[1]);
+			if (d < best) {
+				best = d;
+				VectorCopy(w, wish);
+				keys = wishspeed;
+			}
+		}
+	}
+	return keys;
+}
+
+// The keys for this frame of the run: what puts the bot where the player
+// was the next frame, looking where he looked
+void BOTLIB_OpeningRun(edict_t *self, bot_input_t *bi, usercmd_t *ucmd)
+{
+	int me = self - g_edicts;
+	const op_run_t *r = &op.runs[op_bot[me].run];
+	int t = op_time(op_bot[me].t0);
+	int k = t + 1 < r->n ? t + 1 : t;
+	const op_frame_t *ft = &r->f[t], *fk = &r->f[k];
+	vec3_t pt, pk, vd, v, wish;
+	float keys = SPEED_RUN;         // how hard: a walk is a walk
+
+	op_origin(ft, pt);
+	op_origin(fk, pk);
+
+	if (op_bot[me].approach) {
+		// on the way to where the piece starts: run at it, looking the way
+		// it goes, turned as a mouse turns
+		vec3_t to = { pt[0] - self->s.origin[0], pt[1] - self->s.origin[1], 0 }, vd, v = { self->velocity[0], self->velocity[1], 0 };
+		float dist = VectorNormalize(to);
+		VectorScale(to, dist < 64 ? 150 : 300, vd);
+		float keys = BOTLIB_BestPush(v, vd, self->groundentity != NULL, wish);
+		float want = RAD2DEG(atan2f(to[1], to[0]));
+		float turn = anglemod(want - bi->viewangles[YAW] + 180) - 180;
+		turn = turn > 40 ? 40 : turn < -40 ? -40 : turn;
+		bi->viewangles[YAW] = anglemod(bi->viewangles[YAW] + turn);
+		bi->viewangles[PITCH] = 0;
+		ucmd->angles[YAW] = ANGLE2SHORT(bi->viewangles[YAW]);
+		ucmd->angles[PITCH] = 0;
+		vec3_t angles = { 0, bi->viewangles[YAW], 0 }, forward, right;
+		AngleVectors(angles, forward, right, NULL);
+		ucmd->forwardmove = keys * DotProduct(wish, forward);
+		ucmd->sidemove = keys * DotProduct(wish, right);
+		ucmd->upmove = 0;
+		return;
+	}
+
+	// the view, as his - but the last piece of a flank looks where the
+	// enemy was, turned to as a mouse turns
+	if (op_bot[me].plan_n && op_bot[me].plan_i == op_bot[me].plan_n - 1) {
+		vec3_t d, ang;
+		VectorSubtract(op_bot[me].plan_look, self->s.origin, d);
+		vectoangles(d, ang);
+		float turn = anglemod(ang[YAW] - bi->viewangles[YAW] + 180) - 180;
+		turn = turn > 40 ? 40 : turn < -40 ? -40 : turn;
+		bi->viewangles[YAW] = anglemod(bi->viewangles[YAW] + turn);
+		bi->viewangles[PITCH] = ang[PITCH] > 180 ? ang[PITCH] - 360 : ang[PITCH];
+	} else {
+		bi->viewangles[YAW] = anglemod(fk->yaw * 0.1f);
+		bi->viewangles[PITCH] = fk->pitch * 0.1f;
+	}
+	ucmd->angles[YAW] = ANGLE2SHORT(bi->viewangles[YAW]);
+	ucmd->angles[PITCH] = ANGLE2SHORT(bi->viewangles[PITCH]);
+
+	// the velocity he had over the next frame, and the way back onto his track
+	vec3_t back = { (pt[0] - self->s.origin[0]) * OP_CATCH_UP, (pt[1] - self->s.origin[1]) * OP_CATCH_UP, 0 };
+	float bl = VectorLength(back);
+	if (bl > OP_CATCH_MAX)
+		VectorScale(back, OP_CATCH_MAX / bl, back);
+	for (int i = 0; i < 2; i++)
+		vd[i] = (pk[i] - pt[i]) * 10 + back[i];
+	vd[2] = 0;
+	VectorSet(v, self->velocity[0], self->velocity[1], 0);
+	float want = VectorLength(vd);
+
+	ucmd->forwardmove = ucmd->sidemove = ucmd->upmove = 0;
+	if (self->groundentity) {
+		if (want < 15)
+			VectorClear(wish);
+		else
+			keys = BOTLIB_BestPush(v, vd, true, wish);
+		// he jumped here: off the ground the next frame, and up
+		if (ft->flags & OPF_GROUND && !(fk->flags & OPF_GROUND) && pk[2] > pt[2] + 4)
+			ucmd->upmove = SPEED_RUN;
+		else if (!(ft->flags & OPF_GROUND) && pk[2] > pt[2] + 4 && pk[2] - self->s.origin[2] > 4)
+			ucmd->upmove = SPEED_RUN;   // he was up in a hop already: catch it
+	} else {
+		// in the air: the push nearest his velocity
+		keys = BOTLIB_BestPush(v, vd, false, wish);
+	}
+	// in the air with a hop of his coming: on the ground a frame (or
+	// near enough), then up again
+	if (!self->groundentity) {
+		if (!(fk->flags & OPF_GROUND) && k + 1 < r->n && !(r->f[k + 1].flags & OPF_GROUND))
+			op_pulse_at[me] = level.framenum + 1;   // he is up a while yet: down early, up again
+		for (int j = t; j + 1 < r->n && j <= t + 2; j++)
+			if ((r->f[j].flags & OPF_GROUND) && !(r->f[j + 1].flags & OPF_GROUND) && r->f[j + 1].o[2] > r->f[j].o[2] + 4) {
+				op_pulse_at[me] = level.framenum + 1;
+				break;
+			}
+	}
+	if (fk->flags & OPF_CROUCH && !ucmd->upmove)
+		ucmd->upmove = -SPEED_RUN;
+
+	vec3_t angles = { 0, bi->viewangles[YAW], 0 }, forward, right;
+	AngleVectors(angles, forward, right, NULL);
+	ucmd->forwardmove = keys * DotProduct(wish, forward);
+	ucmd->sidemove = keys * DotProduct(wish, right);
+}
+
+// should this frame's steps press the jump afresh, to hop through a landing?
+qboolean BOTLIB_OpeningPulse(edict_t *self)
+{
+	int me = self - g_edicts;
+	return me >= 1 && me <= MAX_CLIENTS && op_pulse_at[me] == level.framenum + 1 && BOTLIB_OpeningActive(self);
+}

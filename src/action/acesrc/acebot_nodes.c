@@ -2620,9 +2620,13 @@ qboolean BOTLIB_FollowPath(edict_t *self)
 				//if (node == self->bot.goal_node)
 				{
 					// Kill velocity, give the bot a chance to adjust to the next goal path
-					self->velocity[0] = 0;
-					self->velocity[1] = 0;
-					self->velocity[2] = -200;
+					// a goal reached on the run: keep running (the stop
+					// is for the points of interest, where it holds)
+					if (nodes[node].type == NODE_POI) {
+						self->velocity[0] = 0;
+						self->velocity[1] = 0;
+						self->velocity[2] = -200;
+					}
 
 					self->bot.bi.speed = 100;
 					//self->bot.bi.actionflags = 0;
@@ -2662,9 +2666,13 @@ qboolean BOTLIB_FollowPath(edict_t *self)
 				if (node == self->bot.goal_node)
 				{
 					// Kill velocity, give the bot a chance to adjust to the next goal path
-					self->velocity[0] = 0;
-					self->velocity[1] = 0;
-					self->velocity[2] = -200;
+					// a goal reached on the run: keep running (the stop
+					// is for the points of interest, where it holds)
+					if (nodes[node].type == NODE_POI) {
+						self->velocity[0] = 0;
+						self->velocity[1] = 0;
+						self->velocity[2] = -200;
+					}
 
 					self->bot.bi.speed = 100;
 					//self->bot.bi.actionflags = 0;

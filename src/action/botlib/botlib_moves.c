@@ -1,0 +1,572 @@
+/*
+ * The players' jumps and ladder climbs, made the way the players make them
+ *
+ * "sv nav_demos" lists the jumps and climbs players made between two nodes
+ * often enough (botlib_demonav.c), links each as a walk so the bot
+ * library's path search goes through it, and keeps how it is done in
+ * bots/nav/<map>.moves. When a bot's path takes it over one, the input
+ * below replaces the bot library's for the length of the move: real keys,
+ * a real jump and the view a player has - where the bot library would
+ * launch the bot by setting its velocity, or climb a ladder the same way.
+ *
+ *   jump    run up to the takeoff along the jump, fast enough (a hop's
+ *           speed counts), jump on the line, steer at the landing in the
+ *           air; too slow or off the line: back up and run at it again
+ *   ladder  up: to where the players held on, face the way they faced,
+ *           forward and up; off at the top toward the exit. down: off
+ *           the edge at the ladder facing it, and down
+ *
+ * The file holds node numbers: it belongs to the .nav saved with it, and
+ * is not used with any other (the node count is checked).
+ */
+
+#include "../g_local.h"
+#include "../acesrc/acebot.h"
+#include "botlib.h"
+
+#define MV_HASH         1024
+#define MV_TAKEOFF_LAT  28      // off the jump's line by more: line up first
+#define MV_BACKUP       120     // how far behind the takeoff a run-up starts
+#define MV_JUMP_TIME    6       // seconds a jump may take, run-up and all
+#define MV_LADDER_TIME  8
+#define MV_TRIES        3
+
+static struct {
+	char        map[MAX_QPATH];
+	int         numnodes;       // the nav they were made for
+	qboolean    loaded;
+	bot_move_t  *moves;
+	int         count, cap;
+	int         head[MV_HASH];
+	int         *next;
+	int         *made, *failed;         // per move, this map
+} mv;
+
+typedef enum { MV_IDLE, MV_APPROACH, MV_BACKUP_RUN, MV_FLIGHT, MV_CLIMB, MV_DESCEND } mv_phase_t;
+
+static struct {
+	int         move;           // index, -1 none
+	mv_phase_t  phase;
+	int         started;        // level.framenum
+	int         tries;
+	float       yaw;            // ladder: the facing that touches it, once found
+	qboolean    found;
+} mv_bot[MAX_CLIENTS + 1];
+
+static unsigned mv_hash(int from, int to)
+{
+	return ((unsigned)from * 7919u + (unsigned)to) % MV_HASH;
+}
+
+static void mv_index(void)
+{
+	free(mv.next);
+	free(mv.made);
+	free(mv.failed);
+	mv.next = malloc(sizeof(int) * (mv.cap ? mv.cap : 1));
+	mv.made = calloc(mv.cap ? mv.cap : 1, sizeof(int));
+	mv.failed = calloc(mv.cap ? mv.cap : 1, sizeof(int));
+	for (int i = 0; i < MV_HASH; i++)
+		mv.head[i] = -1;
+	for (int i = 0; i < mv.count; i++) {
+		unsigned h = mv_hash(mv.moves[i].from, mv.moves[i].to);
+		mv.next[i] = mv.head[h];
+		mv.head[h] = i;
+	}
+}
+
+static int mv_find(int from, int to)
+{
+	if (from < 0 || to < 0 || !mv.count || !mv.next)
+		return -1;
+	for (int i = mv.head[mv_hash(from, to)]; i >= 0; i = mv.next[i])
+		if (mv.moves[i].from == from && mv.moves[i].to == to)
+			return i;
+	return -1;
+}
+
+void BOTLIB_MovesClear(void)
+{
+	free(mv.moves);
+	free(mv.next);
+	free(mv.made);
+	free(mv.failed);
+	memset(&mv, 0, sizeof(mv));
+	for (int i = 0; i <= MAX_CLIENTS; i++)
+		mv_bot[i].move = -1;
+	// made for this map now, by the generator: no file to read
+	Q_strlcpy(mv.map, level.mapname, sizeof(mv.map));
+	mv.numnodes = numnodes;
+	mv.loaded = true;
+	mv_index();
+}
+
+void BOTLIB_MovesAdd(const bot_move_t *m)
+{
+	if (mv.count == mv.cap) {
+		mv.cap = mv.cap ? mv.cap * 2 : 64;
+		mv.moves = realloc(mv.moves, sizeof(*mv.moves) * mv.cap);
+	}
+	mv.moves[mv.count++] = *m;
+	mv.numnodes = numnodes;
+	mv_index();
+}
+
+static void mv_path(char *out, size_t size)
+{
+	cvar_t *game = gi.cvar("game", "action", 0), *botdir = gi.cvar("botdir", "bots", 0);
+	Q_snprintf(out, size, "./%s/%s/nav/%s.moves", game->string[0] ? game->string : "action", botdir->string, level.mapname);
+}
+
+void BOTLIB_MovesSave(void)
+{
+	char path[MAX_OSPATH];
+	FILE *f;
+
+	mv_path(path, sizeof(path));
+	if (!(f = fopen(path, "w"))) {
+		gi.cprintf(NULL, PRINT_HIGH, "moves: cannot write %s\n", path);
+		return;
+	}
+	fprintf(f, "// %s: the players' jumps and ladder climbs, for the nav of %d nodes\n", level.mapname, numnodes);
+	fprintf(f, "// kind from to players  ax ay az  bx by bz  speed yaw z2  (1 jump, 2 ladder up, 3 ladder down)\n");
+	fprintf(f, "nodes %d\n", numnodes);
+	for (int i = 0; i < mv.count; i++) {
+		const bot_move_t *m = &mv.moves[i];
+		fprintf(f, "%d %d %d %d  %.1f %.1f %.1f  %.1f %.1f %.1f  %.0f %.1f %.1f\n", m->kind, m->from, m->to, m->count,
+			m->a[0], m->a[1], m->a[2], m->b[0], m->b[1], m->b[2], m->speed, m->yaw, m->z2);
+	}
+	fclose(f);
+	gi.cprintf(NULL, PRINT_HIGH, "moves: %d written to %s\n", mv.count, path);
+}
+
+static void mv_load(void)
+{
+	char path[MAX_OSPATH], line[512];
+	FILE *f;
+	int file_nodes = -1;
+
+	if (mv.loaded && !strcmp(mv.map, level.mapname) && mv.numnodes == numnodes)
+		return;
+	free(mv.moves);
+	free(mv.next);
+	free(mv.made);
+	free(mv.failed);
+	memset(&mv, 0, sizeof(mv));
+	for (int i = 0; i <= MAX_CLIENTS; i++)
+		mv_bot[i].move = -1;
+	Q_strlcpy(mv.map, level.mapname, sizeof(mv.map));
+	mv.numnodes = numnodes;
+	mv.loaded = true;
+
+	mv_path(path, sizeof(path));
+	if ((f = fopen(path, "r")) != NULL) {
+		while (fgets(line, sizeof(line), f)) {
+			bot_move_t m;
+			if (line[0] == '/')
+				continue;
+			if (sscanf(line, "nodes %d", &file_nodes) == 1)
+				continue;
+			memset(&m, 0, sizeof(m));
+			if (sscanf(line, "%d %d %d %d %f %f %f %f %f %f %f %f %f", &m.kind, &m.from, &m.to, &m.count,
+				&m.a[0], &m.a[1], &m.a[2], &m.b[0], &m.b[1], &m.b[2], &m.speed, &m.yaw, &m.z2) != 13)
+				continue;
+			if (m.from < 0 || m.to < 0 || m.from >= numnodes || m.to >= numnodes)
+				continue;
+			if (mv.count == mv.cap) {
+				mv.cap = mv.cap ? mv.cap * 2 : 64;
+				mv.moves = realloc(mv.moves, sizeof(*mv.moves) * mv.cap);
+			}
+			mv.moves[mv.count++] = m;
+		}
+		fclose(f);
+		if (file_nodes != numnodes) {
+			gi.dprintf("%s: %s was made for a nav of %d nodes, this one has %d: not used\n", __func__, path, file_nodes, numnodes);
+			mv.count = 0;
+		}
+	}
+	mv_index();
+	if (mv.count)
+		gi.dprintf("%s: %d jumps and ladders for %s\n", __func__, mv.count, level.mapname);
+}
+
+// the move keys for a horizontal direction, against the view's yaw
+static void mv_keys(float yaw, const vec3_t wish, usercmd_t *ucmd)
+{
+	vec3_t angles = { 0, yaw, 0 }, forward, right;
+	AngleVectors(angles, forward, right, NULL);
+	ucmd->forwardmove = SPEED_RUN * DotProduct(wish, forward);
+	ucmd->sidemove = SPEED_RUN * DotProduct(wish, right);
+}
+
+static void mv_view(bot_input_t *bi, usercmd_t *ucmd, float yaw, float pitch)
+{
+	bi->viewangles[YAW] = anglemod(yaw);
+	bi->viewangles[PITCH] = pitch;
+	ucmd->angles[YAW] = ANGLE2SHORT(bi->viewangles[YAW]);
+	ucmd->angles[PITCH] = ANGLE2SHORT(pitch);
+}
+
+static float mv_yaw_to(const vec3_t from, const vec3_t to)
+{
+	return RAD2DEG(atan2f(to[1] - from[1], to[0] - from[0]));
+}
+
+static float mv_dist_xy(const vec3_t a, const vec3_t b)
+{
+	return sqrtf((a[0] - b[0]) * (a[0] - b[0]) + (a[1] - b[1]) * (a[1] - b[1]));
+}
+
+// a ladder ahead: the player movement looks one unit ahead, flat, but a
+// bot standing against it is snapped up to a unit or two off; pressing
+// forward closes that, and the climb starts
+static qboolean mv_on_ladder(edict_t *ent, float yaw)
+{
+	vec3_t fwd = { cosf(DEG2RAD(yaw)), sinf(DEG2RAD(yaw)), 0 }, spot;
+	VectorMA(ent->s.origin, 3, fwd, spot);
+	trace_t tr = gi.trace(ent->s.origin, ent->mins, ent->maxs, spot, ent, MASK_PLAYERSOLID);
+	return tr.fraction < 1 && (tr.contents & CONTENTS_LADDER);
+}
+
+// the bot library's link from -> to taken out: the paths go round it
+static void mv_unlink(int from, int to)
+{
+	for (int l = 0; l < nodes[from].num_links; l++) {
+		if (nodes[from].links[l].targetNode != to)
+			continue;
+		for (int k = l; k + 1 < nodes[from].num_links; k++)
+			nodes[from].links[k] = nodes[from].links[k + 1];
+		nodes[from].num_links--;
+		return;
+	}
+}
+
+static void mv_end(int me)
+{
+
+	int i = mv_bot[me].move;
+	if (i >= 0 && i < mv.count) {
+		const bot_move_t *m = &mv.moves[i];
+		edict_t *e = g_edicts + me;
+		if (e->health > 0) {
+			qboolean made = Distance(e->s.origin, nodes[m->to].origin) < 96 && fabsf(e->s.origin[2] - nodes[m->to].origin[2]) < 40;
+			if (made)
+				mv.made[i]++;
+			else {
+				mv.failed[i]++;
+				// a fresh path, not straight back at it
+				e->bot.state = BOT_MOVE_STATE_NAV;
+				e->bot.goal_node = INVALID;
+				// one the bots keep failing: off the map's paths till the next load
+				if (mv.failed[i] >= 3 && mv.failed[i] > 2 * mv.made[i]) {
+					mv_unlink(m->from, m->to);
+				}
+			}
+		}
+	}
+	mv_bot[me].move = -1;
+	mv_bot[me].phase = MV_IDLE;
+}
+
+// a move under way, or one starting: the bot's next link is one
+qboolean BOTLIB_MoveActive(edict_t *ent)
+{
+	int me = ent - g_edicts;
+
+	if (me < 1 || me > MAX_CLIENTS || numnodes <= 0)
+		return false;
+	mv_load();
+	if (!mv.count)
+		return false;
+	if (mv_bot[me].move >= 0) {
+		const bot_move_t *m = &mv.moves[mv_bot[me].move];
+		int limit = (m->kind == BOT_MOVE_JUMP ? MV_JUMP_TIME : MV_LADDER_TIME) * HZ;
+		if (ent->health <= 0 || level.framenum - mv_bot[me].started > limit) {
+			mv_end(me);
+			return false;
+		}
+		return true;
+	}
+	if (ent->bot.bi.actionflags & ACTION_HOLDPOS)
+		return false;
+	int i = mv_find(ent->bot.current_node, ent->bot.next_node);
+	if (i < 0)
+		return false;
+	// a jump's run-up is the bot's own until near: it may come hopping
+	const bot_move_t *m = &mv.moves[i];
+	if (m->kind == BOT_MOVE_JUMP && mv_dist_xy(ent->s.origin, m->a) > 160)
+		return false;
+	if (m->kind != BOT_MOVE_JUMP && mv_dist_xy(ent->s.origin, m->a) > 96)
+		return false;   // a ladder: the bot library walks it there
+	mv_bot[me].move = i;
+	mv_bot[me].phase = m->kind == BOT_MOVE_JUMP ? MV_APPROACH : m->kind == BOT_MOVE_LADDER_UP ? MV_CLIMB : MV_DESCEND;
+	mv_bot[me].started = level.framenum;
+	mv_bot[me].tries = 0;
+	mv_bot[me].found = false;
+	return true;
+}
+
+// The air move that gains the most speed while turning toward the target:
+// the wish held at the angle where the air acceleration (30 u/s a frame at
+// 10 Hz, to at most 300 along the wish) all goes into the speed, on the
+// side the target is; turned hard if the target is over 60 degrees off.
+static void mv_strafe(edict_t *ent, const vec3_t target, vec3_t wish)
+{
+	vec3_t v = { ent->velocity[0], ent->velocity[1], 0 }, t;
+	float speed = VectorNormalize(v);
+	float frametime = 1.0f / HZ;
+
+	VectorSubtract(target, ent->s.origin, t);
+	t[2] = 0;
+	if (VectorNormalize(t) < 1 || speed < 1) {
+		VectorCopy(speed < 1 ? t : v, wish);
+		return;
+	}
+	float cross = v[0] * t[1] - v[1] * t[0], dot = DotProduct(v, t);
+	float side = cross >= 0 ? 1 : -1, theta;
+	if (dot < 0.5f)
+		theta = M_PI / 2;
+	else {
+		float c = (300 - 300 * frametime) / speed;
+		theta = c >= 1 ? acosf(Q_clipf(dot, -1, 1)) : acosf(c);
+	}
+	float cs = cosf(theta), sn = sinf(theta) * side;
+	wish[0] = v[0] * cs - v[1] * sn;
+	wish[1] = v[0] * sn + v[1] * cs;
+	wish[2] = 0;
+}
+
+// In the air on a jump: the velocity that comes down on the landing is
+// the way still to go over the time left to fall to its height. Short of
+// it, strafe for speed toward the landing; over it, or off to a side,
+// push the difference - the air takes 30 u/s a frame either way.
+static void mv_flight(edict_t *ent, const vec3_t landing, vec3_t wish)
+{
+	float g = sv_gravity ? sv_gravity->value : 800;
+	float vz = ent->velocity[2], above = ent->s.origin[2] - landing[2];
+	float disc = vz * vz + 2 * g * above;
+	vec3_t to = { landing[0] - ent->s.origin[0], landing[1] - ent->s.origin[1], 0 };
+	vec3_t v = { ent->velocity[0], ent->velocity[1], 0 }, need, diff;
+
+	if (disc < 0) {             // cannot get up there now: all it has at it
+		mv_strafe(ent, landing, wish);
+		return;
+	}
+	float t = (vz + sqrtf(disc)) / g;
+	if (t < 0.05f)
+		t = 0.05f;
+	VectorScale(to, 1 / t, need);
+	float speed = VectorLength(v), need_speed = VectorLength(need);
+	VectorNormalize2(need, diff);
+	float on_line = speed > 1 ? DotProduct(v, diff) / speed : 0;
+	if (need_speed > speed + 10 && on_line > 0.87f) {
+		mv_strafe(ent, landing, wish);
+		return;
+	}
+	VectorSubtract(need, v, diff);
+	if (VectorNormalize2(diff, wish) < 1)
+		VectorCopy(diff, wish);
+	wish[2] = 0;
+}
+
+static qboolean mv_jump(edict_t *ent, int me, const bot_move_t *m, bot_input_t *bi, usercmd_t *ucmd)
+{
+	vec3_t d = { m->b[0] - m->a[0], m->b[1] - m->a[1], 0 }, rel, wish;
+	VectorNormalize(d);
+	VectorSubtract(ent->s.origin, m->a, rel);
+	float along = rel[0] * d[0] + rel[1] * d[1];
+	float lat = fabsf(rel[0] * d[1] - rel[1] * d[0]);
+	float v_along = ent->velocity[0] * d[0] + ent->velocity[1] * d[1];
+
+	ucmd->upmove = 0;
+	qboolean down_jump = m->b[2] < m->a[2] - 8;
+	if (!ent->groundentity && mv_bot[me].phase != MV_FLIGHT && !(down_jump && along > 0)) {
+		// in the air but not from our jump (came hopping, stepped off a
+		// stair, was hit): down first, then the run at it
+		vec3_t to;
+		VectorSubtract(m->a, ent->s.origin, to);
+		to[2] = 0;
+		if (VectorNormalize(to) < 1)
+			VectorCopy(d, to);
+		mv_view(bi, ucmd, RAD2DEG(atan2f(to[1], to[0])), 0);
+		mv_keys(bi->viewangles[YAW], to, ucmd);
+		return true;
+	}
+	if (!ent->groundentity) {
+		// in the air: strafe toward the landing, gaining speed
+		if (mv_bot[me].phase == MV_APPROACH || mv_bot[me].phase == MV_BACKUP_RUN)
+			mv_bot[me].phase = MV_FLIGHT;       // went off the edge: make what we can of it
+		mv_flight(ent, m->b, wish);
+		mv_view(bi, ucmd, RAD2DEG(atan2f(ent->velocity[1], ent->velocity[0])), 0);
+		mv_keys(bi->viewangles[YAW], wish, ucmd);
+		return true;
+	}
+	if (mv_bot[me].phase == MV_FLIGHT) {
+		mv_end(me);         // down again: done, made or not
+		return false;
+	}
+
+	vec3_t target;
+	if (mv_bot[me].phase == MV_BACKUP_RUN) {
+		VectorMA(m->a, -MV_BACKUP, d, target);
+		if (along < -MV_BACKUP + 24 && lat < MV_TAKEOFF_LAT) {
+			mv_bot[me].phase = MV_APPROACH;
+			VectorCopy(m->a, target);
+		}
+	} else if (along > -24) {
+		if (lat < MV_TAKEOFF_LAT && v_along >= m->speed * 0.92f) {
+			// on the line and fast enough: jump
+			ucmd->upmove = SPEED_RUN;
+			mv_bot[me].phase = MV_FLIGHT;
+			mv_view(bi, ucmd, mv_yaw_to(m->a, m->b), 0);
+			mv_keys(bi->viewangles[YAW], d, ucmd);
+			return true;
+		}
+		if (++mv_bot[me].tries > MV_TRIES) {
+			mv_end(me);
+			return false;
+		}
+		mv_bot[me].phase = MV_BACKUP_RUN;
+		VectorMA(m->a, -MV_BACKUP, d, target);
+	} else if (lat > MV_TAKEOFF_LAT && along > -MV_BACKUP) {
+		VectorMA(m->a, -MV_BACKUP, d, target);      // line up behind it
+	} else {
+		VectorMA(m->a, 24, d, target);              // run through the takeoff
+	}
+	VectorSubtract(target, ent->s.origin, wish);
+	wish[2] = 0;
+	if (VectorNormalize(wish) < 1)
+		VectorCopy(d, wish);
+	mv_view(bi, ucmd, RAD2DEG(atan2f(wish[1], wish[0])), 0);
+	mv_keys(bi->viewangles[YAW], wish, ucmd);
+	return true;
+}
+
+// The facing that has the ladder just ahead, as the player movement
+// wants it. A body is a box square to the world: pushed straight into the
+// face that touches, it stays put and climbs; pushed at a slant it slides
+// along it and off a pole. So the four square ways first.
+static qboolean mv_find_facing(edict_t *ent, int me, const bot_move_t *m)
+{
+	float tries[8];
+	int n = 0;
+
+	for (int k = 0; k < 4; k++)
+		tries[n++] = k * 90;
+	tries[n++] = m->yaw;
+	tries[n++] = mv_yaw_to(ent->s.origin, m->a);
+	for (int k = 0; k < n; k++) {
+		if (mv_on_ladder(ent, tries[k])) {
+			mv_bot[me].yaw = tries[k];
+			mv_bot[me].found = true;
+			return true;
+		}
+	}
+	return false;
+}
+
+static qboolean mv_ladder(edict_t *ent, int me, const bot_move_t *m, bot_input_t *bi, usercmd_t *ucmd)
+{
+	vec3_t wish, pole = { m->a[0], m->a[1], ent->s.origin[2] };
+	float dist = mv_dist_xy(ent->s.origin, m->a);
+	qboolean up = m->kind == BOT_MOVE_LADDER_UP;
+
+
+	ucmd->upmove = 0;
+	// still touching it the way we held on, or another way now
+	qboolean on = mv_bot[me].found && mv_on_ladder(ent, mv_bot[me].yaw);
+	// up at the top: the feet over the landing's floor - no grabbing the
+	// ladder again from there, it only takes the bot back down it
+	qboolean at_top = up && mv_bot[me].found && ent->s.origin[2] >= m->b[2] - 8;
+	if (!on && dist < 40 && !at_top)
+		on = mv_find_facing(ent, me, m);
+
+	if (getenv("DN_LTOP") && up && ent->s.origin[2] > m->z2 - 80)    // LTOP temporary
+		gi.dprintf("LTOP %d c%d move %d at %.0f %.0f %.0f z2 %.0f b %.0f %.0f %.0f on %d found %d yaw %.0f gnd %d vel %.0f %.0f %.0f\n", (int)level.framenum, me, mv_bot[me].move,
+			ent->s.origin[0], ent->s.origin[1], ent->s.origin[2], m->z2, m->b[0], m->b[1], m->b[2], on, mv_bot[me].found, mv_bot[me].yaw, ent->groundentity != NULL, ent->velocity[0], ent->velocity[1], ent->velocity[2]);
+	if (up) {
+		// stood at the landing's height: there, whatever the ground test
+		// says (the top of a pole carries a body without being ground)
+		if (fabsf(ent->s.origin[2] - m->b[2]) < 8 && fabsf(ent->velocity[2]) < 1 && mv_dist_xy(ent->s.origin, m->b) < 48) {
+			mv_end(me);
+			return false;
+		}
+		if (ent->groundentity && ent->s.origin[2] > m->b[2] - 24) {
+			mv_end(me);         // at the top
+			return false;
+		}
+		if (mv_bot[me].found && (ent->s.origin[2] >= m->b[2] + 16 || (!on && ent->s.origin[2] >= m->z2 - 16))) {
+			// over the top, or high enough on a ladder that runs on past the
+			// floor (the feet clear its edge): off it and onto the landing,
+			// steering to come down on it - in the air a frame gives 30 u/s
+			// either way, on the ladder 25 u/s sideways at most
+			mv_flight(ent, m->b, wish);
+			float to_yaw = RAD2DEG(atan2f(m->b[1] - ent->s.origin[1], m->b[0] - ent->s.origin[0]));
+			mv_view(bi, ucmd, to_yaw, 0);
+			mv_keys(to_yaw, wish, ucmd);
+			ucmd->upmove = 0;
+			return true;
+		}
+		if (!on) {
+			// to the pole, facing it; slow near it, not to slide past
+			VectorSubtract(pole, ent->s.origin, wish);
+			wish[2] = 0;
+			VectorNormalize(wish);
+			mv_view(bi, ucmd, RAD2DEG(atan2f(wish[1], wish[0])), 0);
+			mv_keys(bi->viewangles[YAW], wish, ucmd);
+			if (dist < 48) {
+				ucmd->forwardmove *= 0.3f;
+				ucmd->sidemove *= 0.3f;
+			}
+			return true;
+		}
+		// on it: look up and push into it - the player movement climbs a
+		// ladder ahead with the view 15 up or more (holding jump instead
+		// would jump off the ground first)
+		mv_view(bi, ucmd, mv_bot[me].yaw, -30);
+		ucmd->forwardmove = SPEED_RUN;
+		ucmd->sidemove = 0;
+		ucmd->upmove = 0;
+		return true;
+	}
+
+	// down: off the edge at the ladder, facing it, then down it
+	if (ent->groundentity && ent->s.origin[2] < m->a[2] + 24) {
+		mv_end(me);             // at the bottom
+		return false;
+	}
+	VectorSubtract(pole, ent->s.origin, wish);
+	wish[2] = 0;
+	VectorNormalize(wish);
+	if (on) {
+		// on it: look down and push into it to go down
+		mv_view(bi, ucmd, mv_bot[me].yaw, 30);
+		ucmd->forwardmove = SPEED_RUN;
+		ucmd->sidemove = 0;
+		return true;
+	}
+	float yaw = RAD2DEG(atan2f(wish[1], wish[0]));
+	mv_view(bi, ucmd, yaw, 0);
+	mv_keys(yaw, wish, ucmd);
+	return true;
+}
+
+// the input for a move under way: true if it was made here
+qboolean BOTLIB_MoveRun(edict_t *ent, bot_input_t *bi, usercmd_t *ucmd)
+{
+	int me = ent - g_edicts;
+
+	if (me < 1 || me > MAX_CLIENTS || mv_bot[me].move < 0 || mv_bot[me].move >= mv.count)
+		return false;
+	const bot_move_t *m = &mv.moves[mv_bot[me].move];
+	if (m->kind == BOT_MOVE_JUMP)
+		return mv_jump(ent, me, m, bi, ucmd);
+	return mv_ladder(ent, me, m, bi, ucmd);
+}
+
+// is a move under way (no side effects: the think asks it before the input)
+qboolean BOTLIB_MoveBusy(edict_t *ent)
+{
+	int me = ent - g_edicts;
+	return me >= 1 && me <= MAX_CLIENTS && mv.count > 0 && mv_bot[me].move >= 0 && mv_bot[me].move < mv.count;
+}

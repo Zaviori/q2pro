@@ -210,6 +210,7 @@ action_src = [
   'src/action/tng_irc.c',
   'src/action/tng_jump.c',
   'src/action/tng_stats.c',
+  'src/shared/mvdpath.c',
   'src/shared/shared.c'
 ]
 
@@ -237,6 +238,10 @@ ltk_src = [
 botlib_src = [
   'src/action/botlib/botlib_ai.c',
   'src/action/botlib/botlib_cmd.c',
+  'src/action/botlib/botlib_demonav.c',
+  'src/action/botlib/botlib_routes.c',
+  'src/action/botlib/botlib_moves.c',
+  'src/action/botlib/botlib_opening.c',
   'src/action/botlib/botlib_communication.c',
   'src/action/botlib/botlib_ctf.c',
   'src/action/botlib/botlib_esp.c',

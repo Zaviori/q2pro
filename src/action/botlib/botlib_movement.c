@@ -4793,7 +4793,6 @@ void BOTLIB_Look(edict_t* self, usercmd_t* ucmd)
 	float turn_speed = 0.3;
 	qboolean reached_look_at = false;
 	// Declarations moved outside the labeled block
-	const int look_ahead = 5;
 	qboolean found_viable_node = false;	
 
 	if (VectorEmpty(self->bot.bi.look_at) == false)
@@ -5130,51 +5129,43 @@ void BOTLIB_Look(edict_t* self, usercmd_t* ucmd)
 	else // if (self->enemy == NULL)
 	{
 	LookAhead:
-		for (int i = self->bot.node_list_current; i < self->bot.node_list_count; i++) // Loop from current node until end of list
+		// Down the way it is going, as far as it can see: the farthest node
+		// of the path ahead that is in sight from the eyes. (It looked at
+		// the fifth node ahead, which on a dense nav is round the next
+		// corner - at the wall - and at the end of a path at the fifth one
+		// back, reading before the list when it was short.)
 		{
-			/*
-			if ((i + look_ahead) < self->bot.node_list_count && self->bot.node_list[i + look_ahead] != INVALID)
-			{
-				int look_node = self->bot.node_list[(i + look_ahead)];
-				if (nodes[look_node].num_links)
-				{
-					int rnd_link = rand() % nodes[look_node].num_links + 1;
-					int rnd_node = nodes[look_node].links[rnd_link].targetNode;
-					if (rnd_node != INVALID)
-					{
-						VectorSubtract(nodes[rnd_node].origin, self->s.origin, self->bot.bi.look_at);
-						BOTLIB_ChangeBotAngleYawPitch(self, self->bot.bi.look_at, false, 0.1);
-						found_viable_node = true;
-						break;
-					}
-				}
+			vec3_t eyes, best = { 0 };
+			VectorCopy(self->s.origin, eyes);
+			eyes[2] += self->viewheight;
+			int last = self->bot.node_list_count;
+			if (last > self->bot.node_list_current + 16)
+				last = self->bot.node_list_current + 16;
+			for (int i = self->bot.node_list_current; i < last; i++) {
+				if (i < 0 || i >= MAX_NODELIST)
+					break;
+				int n = self->bot.node_list[i];
+				if (n == INVALID || n < 0 || n >= numnodes)
+					break;
+				vec3_t spot;
+				VectorCopy(nodes[n].origin, spot);
+				spot[2] = nodes[n].origin[2] + self->viewheight;
+				if (Distance(eyes, spot) > 1200)
+					break;
+				trace_t lt = gi.trace(eyes, NULL, NULL, spot, self, MASK_SOLID);
+				if (lt.fraction < 1)
+					continue;       // round a corner: one further on may show again
+				if (Distance(eyes, spot) > 64)
+					VectorCopy(spot, best);
 			}
-			*/
-
-			// Look x nodes ahead
-			if ((i + look_ahead) < self->bot.node_list_count && self->bot.node_list[i + look_ahead] != INVALID)
-			{
-				VectorSubtract(nodes[self->bot.node_list[(i + look_ahead)]].origin, self->s.origin, self->bot.bi.look_at);
-				////BOTLIB_ChangeBotAngleYawPitch(self, self->bot.bi.look_at, false, turn_speed, true, true);
+			if (!VectorEmpty(best)) {
+				VectorSubtract(best, eyes, self->bot.bi.look_at);
 				found_viable_node = true;
-				break;
-			}
-			// Look x nodes behind
-			else if ((i - look_ahead) < self->bot.node_list_count && self->bot.node_list[(i - look_ahead)] != INVALID)
-			{
-				VectorSubtract(nodes[self->bot.node_list[(i - look_ahead)]].origin, self->s.origin, self->bot.bi.look_at);
-				////BOTLIB_ChangeBotAngleYawPitch(self, self->bot.bi.look_at, false, turn_speed, true, true);
+			} else if (VectorLength(tv(self->velocity[0], self->velocity[1], 0)) > 50) {
+				VectorSet(self->bot.bi.look_at, self->velocity[0], self->velocity[1], 0);
 				found_viable_node = true;
-				break;
 			}
-			else
-				break;
 		}
-		//if (found_viable_node)
-		//	Com_Printf("%s found_viable_node [%d]\n", __func__, level.framenum);
-		//else
-		//	Com_Printf("%s no node [%d]\n", __func__, level.framenum);
-
 		if (0 && found_viable_node == false && self->bot.next_node != INVALID && nodes[self->bot.next_node].num_links)
 		{
 			//for (int i = 0; i < nodes[self->bot.current_node].num_links; i++)
@@ -5921,6 +5912,10 @@ void BOTLIB_Wander(edict_t* self, usercmd_t* ucmd)
 				else
 					self->just_spawned_timeout = 0; // No wait
 			}
+			// on one of the players' opening routes: go when they did
+			int route_go = BOTLIB_RouteWait(self);
+			if (route_go >= 0)
+				self->just_spawned_timeout = route_go;
 
 			self->bot.bi.actionflags |= ACTION_HOLDPOS;
 			return;

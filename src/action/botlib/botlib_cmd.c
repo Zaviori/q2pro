@@ -8,6 +8,34 @@ qboolean BOTLIB_SV_Cmds(void)
 	char* cmd;
 	cmd = gi.argv(1);
 
+	// sv nav_demos [count] [save]: bot navigation from the map's demos,
+	// and written to the map's .nav with "save" (a dedicated server has
+	// no player to send the nav_* commands)
+	if (Q_stricmp(cmd, "nav_demos") == 0)
+	{
+		if (gi.argc() <= 2 || atoi(gi.argv(2)) >= 0) // -1: save what is loaded, as it is
+			BOTLIB_NavFromDemos(gi.argc() > 2 ? atoi(gi.argv(2)) : 0);
+		if (gi.argc() > 3 && Q_stricmp(gi.argv(3), "save") == 0)
+		{
+			BOTLIB_NavDemosMakeDirs();
+#ifdef USE_ZLIB
+			BOTLIB_SaveNavCompressed();
+#else
+			BOTLIB_SaveNav();
+#endif
+			BOTLIB_MovesSave();     // the jumps and ladders, numbered for this nav
+		}
+		return true;
+	}
+
+	// sv nav_routes [count]: the players' opening routes from the map's
+	// demos, written to bots/nav/<map>.routes
+	if (Q_stricmp(cmd, "nav_routes") == 0)
+	{
+		BOTLIB_RoutesFromDemos(gi.argc() > 2 ? atoi(gi.argv(2)) : 0);
+		return true;
+	}
+
 	if (Q_stricmp(cmd, "bots") == 0)
 	{
 		int cc = gi.argc();
@@ -517,6 +545,11 @@ qboolean BOTLIB_Commands(edict_t* ent)
 #endif
 			return true;
 		}
+	}
+	else if (Q_stricmp(cmd, "nav_demos") == 0) // Bot nav from the map's demos in demos/
+	{
+		BOTLIB_NavFromDemos(gi.argc() > 2 ? atoi(gi.argv(2)) : 0);
+		return true;
 	}
 	else if (Q_stricmp(cmd, "nav_save") == 0) // Save bot nav to file
 	{

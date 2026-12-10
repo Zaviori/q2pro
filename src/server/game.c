@@ -713,9 +713,30 @@ static void PF_LocalSound(edict_t *target, const vec3_t origin,
     PF_Unicast(target, !!(channel & CHAN_RELIABLE));
 }
 
+// A bot is moved from the game's own frame, outside any client's message,
+// so there is no sv_client to take the parameters from, and svs.pmp is the
+// bare defaults: no air acceleration setting, no strafe jump hack (a hard
+// landing then blocks the next jump for 144-200 ms). Give it what a player
+// connecting with the Q2PRO or AQtion protocol gets.
+static const pmoveParams_t *bot_pmove_params(void)
+{
+    static pmoveParams_t bot;
+
+    bot = svs.pmp;
+    bot.airaccelerate = sv_airaccelerate->integer;
+    bot.speedmult = 2;
+    if (sv_qwmod->integer)
+        PmoveEnableQW(&bot);
+    bot.strafehack = sv_strafejump_hack->integer >= 1;
+    bot.flyhack = true;
+    bot.flyfriction = 4;
+    bot.waterhack = sv_waterjump_hack->integer >= 1;
+    return &bot;
+}
+
 void PF_Pmove(void *pm)
 {
-    const pmoveParams_t *pmp = sv_client ? &sv_client->pmp : &svs.pmp;
+    const pmoveParams_t *pmp = sv_client ? &sv_client->pmp : bot_pmove_params();
 
     if (IS_NEW_GAME_API)
         PmoveNew(pm, pmp);
