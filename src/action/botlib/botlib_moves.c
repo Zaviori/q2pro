@@ -192,7 +192,7 @@ qboolean BOTLIB_MoveTooHard(edict_t *ent, int from, int to)
 }
 
 // the planner's cost of the link from->to: the players' harder jumps
-// cheaper for the skilled (above 5, by up to "bot_hardjump" (0.5) of the
+// cheaper for the skilled (above 5, by up to "bot_hardjump" (0.8) of the
 // cost at 10 for the hardest), so they go the way the good players went
 float BOTLIB_MoveCostScale(edict_t *ent, int from, int to)
 {
@@ -200,7 +200,7 @@ float BOTLIB_MoveCostScale(edict_t *ent, int from, int to)
 	if (!mv.count || !mv.diff || !ent || !ent->is_bot)
 		return 1;
 	if (!bias)
-		bias = gi.cvar("bot_hardjump", "0.5", 0);
+		bias = gi.cvar("bot_hardjump", "0.8", 0);
 	float k = bias->value * Q_clipf((BOTLIB_SkillLevel(ent) - 5) / 5, 0, 1);
 	if (k <= 0)
 		return 1;

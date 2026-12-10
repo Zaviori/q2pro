@@ -1018,14 +1018,14 @@ static int op_by_weapon(edict_t *self, int *list, float *dist, int n)
 }
 
 // The skilled go the hard way: above skill 5, with a chance rising to
-// "bot_hardbias" (0.7) at 10, keep only the harder half of the pieces that
+// "bot_hardbias" (1: always) at 10, keep only the harder half of the pieces that
 // fit (by their rating) - the cap lets a skilled bot take the hard jumps,
 // this makes it want them
 static int op_by_skill(edict_t *self, int *list, float *dist, int n)
 {
 	static cvar_t *bias;
 	if (!bias)
-		bias = gi.cvar("bot_hardbias", "0.7", 0);
+		bias = gi.cvar("bot_hardbias", "1", 0);
 	float p = bias->value * Q_clipf((BOTLIB_SkillLevel(self) - 5) / 5, 0, 1);
 	if (n < 2 || p <= 0 || random() >= p)
 		return n;
