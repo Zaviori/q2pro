@@ -1,6 +1,19 @@
 #include "../g_local.h"
 #include "../acesrc/acebot.h"
 #include "botlib.h"
+static qboolean bot_reacting[MAX_CLIENTS + 1];   // AIM temporary
+static float aim_stage[MAX_CLIENTS + 1][3];   // AIM temporary
+static float aim_err_now(edict_t *self)
+{
+	if (!self->enemy)
+		return -1;
+	vec3_t to, fwd, ang = { self->bot.bi.viewangles[PITCH], self->bot.bi.viewangles[YAW], 0 };
+	VectorSubtract(self->enemy->s.origin, self->s.origin, to);
+	VectorNormalize(to);
+	AngleVectors(ang, fwd, NULL, NULL);
+	return RAD2DEG(acosf(Q_clipf(DotProduct(fwd, to), -1, 1)));
+}
+static qboolean BOTLIB_Reacting(edict_t *e) { int m = e - g_edicts; return m >= 1 && m <= MAX_CLIENTS && bot_reacting[m]; }
 
 void BOTLIB_Init(edict_t* self)
 {
@@ -611,6 +624,11 @@ void BOTLIB_BotInputToUserCommand(edict_t* ent, bot_input_t* bi, usercmd_t* ucmd
 				}
 			}
 		}
+	}
+	{
+		int me_ = ent - g_edicts;     // AIM temporary
+		if (me_ >= 1 && me_ <= MAX_CLIENTS)
+			bot_reacting[me_] = reacting;
 	}
 	qboolean fired = (bi->actionflags & ACTION_ATTACK) != 0;
 	if (bi->actionflags & ACTION_ATTACK) ucmd->buttons |= BUTTON_ATTACK;
@@ -1523,8 +1541,10 @@ void BOTLIB_Think(edict_t* self)
 	}
 
 	BOTLIB_TouchingLadder(self);
+	aim_stage[self - g_edicts][0] = aim_err_now(self);   // AIM temporary
 	if (!playing_opening || self->bot.see_enemies)
 		BOTLIB_Look(self, &ucmd);       // (an opening kept through a fight: the aim is the bot library's)
+	aim_stage[self - g_edicts][1] = aim_err_now(self);   // AIM temporary
 
 	BOTLIB_ChooseWeapon(self);
 
@@ -1610,6 +1630,7 @@ end_think:
 	// bots off every ladder, which the bot library then faked by setting
 	// their velocity. (It was not used for anything else.)
 
+	aim_stage[self - g_edicts][2] = aim_err_now(self);   // AIM temporary
 	BOTLIB_BotInputToUserCommand(self, &self->bot.bi, &ucmd, self->bot.bi.viewangles, self->client->ps.pmove.pm_time);
 
 	// The move as a player's client sends it: several commands a server
@@ -1634,6 +1655,21 @@ end_think:
 				sqrtf(self->velocity[0] * self->velocity[0] + self->velocity[1] * self->velocity[1]), BOTLIB_OpeningActive(self), self->bot.see_enemies, BOTLIB_FightActive(self),
 				(ucmd.buttons & BUTTON_ATTACK) != 0, self->bot.enemy_in_xhair, self->client->weaponstate, self->bot.enemy_dist,
 				SHORT2ANGLE(ucmd.angles[YAW]), SHORT2ANGLE(ucmd.angles[PITCH]), self->enemy ? (int)(self->enemy - g_edicts) : 0, BOTLIB_MoveActive(self));
+	if (getenv("DN_POS") && self->bot.see_enemies && self->enemy && self->health > 0 && self->solid != SOLID_NOT && team_round_going) {    // AIM temporary
+		vec3_t to, ang, fwd;
+		VectorSubtract(self->enemy->s.origin, self->s.origin, to);
+		float d = VectorNormalize(to);
+		AngleVectors(self->client->v_angle, fwd, NULL, NULL);
+		float err = RAD2DEG(acosf(Q_clipf(DotProduct(fwd, to), -1, 1)));
+		VectorSet(ang, self->bot.bi.viewangles[PITCH], self->bot.bi.viewangles[YAW], 0);
+		AngleVectors(ang, fwd, NULL, NULL);
+		float werr = RAD2DEG(acosf(Q_clipf(DotProduct(fwd, to), -1, 1)));
+		vec3_t la;
+		VectorCopy(self->bot.bi.look_at, la);
+		float lerr = VectorNormalize(la) > 0 ? RAD2DEG(acosf(Q_clipf(DotProduct(la, to), -1, 1))) : -1;
+		gi.dprintf("AIM %d c%d err %.1f dist %.0f fire %d xhair %d ws %d react %d want %.1f lookat %.1f stages %.1f %.1f %.1f w %d %s\n", (int)level.framenum, (int)(self - g_edicts), err, d,
+			(ucmd.buttons & BUTTON_ATTACK) != 0, self->bot.enemy_in_xhair, self->client->weaponstate, BOTLIB_Reacting(self), werr, lerr, aim_stage[self - g_edicts][0], aim_stage[self - g_edicts][1], aim_stage[self - g_edicts][2], self->client->weapon ? self->client->weapon->typeNum : 0, self->client->weapon ? self->client->weapon->pickup_name : "none");
+	}
 	if (getenv("DN_POS") && self->health > 0 && self->solid != SOLID_NOT && team_round_going) {    // VELW temporary
 		float dv = Distance(velw_before, self->velocity);
 		if (dv > 60)
