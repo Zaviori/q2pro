@@ -58,6 +58,7 @@ static struct {
 	qboolean    via;            // a launched double jump: on the ledge, launch on
 	qboolean    launched;
 	int         air;            // frames in the air before its own jump
+	vec3_t      aim;            // a launched arc's landing, steered to in the air
 } mv_bot[MAX_CLIENTS + 1];
 
 static unsigned mv_hash(int from, int to)
@@ -512,6 +513,33 @@ static qboolean mv_arc(edict_t *ent, const vec3_t to, float clear)
 }
 
 static char mv_arc_why[64];   // ARC temporary
+// the time left to come down to z on this arc, -1 if it never gets up there
+static float mv_fall_time(float z, float vz, float tz, float g)
+{
+	if (z + (vz > 0 ? vz * vz / (2 * g) : 0) < tz)
+		return -1;
+	return (vz + sqrtf(max(vz * vz + 2 * g * (z - tz), 0.0f))) / g;
+}
+
+// the across speed of a launched arc, in the air: whatever lands it on its
+// aim when it comes down there - so an arc that slid up a wall at first
+// (a bot against the box it jumps onto) still comes down on it
+static void mv_steer(const vec3_t pos, float vz, const vec3_t aim, float g, float out[2])
+{
+	float T = mv_fall_time(pos[2], vz, aim[2] + 2, g);
+	out[0] = out[1] = 0;
+	if (T < 0)
+		return;
+	T = max(T, 0.05f);
+	out[0] = (aim[0] - pos[0]) / T;
+	out[1] = (aim[1] - pos[1]) / T;
+	float sp = sqrtf(out[0] * out[0] + out[1] * out[1]);
+	if (sp > 600) {
+		out[0] *= 600 / sp;
+		out[1] *= 600 / sp;
+	}
+}
+
 static qboolean mv_arc_to(edict_t *ent, const vec3_t to, float clear)
 {
 	float g = sv_gravity ? sv_gravity->value : 800;
@@ -527,24 +555,68 @@ static qboolean mv_arc_to(edict_t *ent, const vec3_t to, float clear)
 		Q_snprintf(mv_arc_why, sizeof(mv_arc_why), "fast%.0f", vh);
 		return false;
 	}
-	vec3_t prev, pos;
-	VectorCopy(from, prev);
-	for (int k = 1; k <= 12; k++) {
-		float t = T * k / 12;
-		VectorMA(from, vh * t, d, pos);
-		pos[2] = from[2] + vz0 * t - 0.5f * g * t * t;
-		if (k == 12)
-			pos[2] += 2;        // onto the ledge, not into it
-		trace_t tr = gi.trace(prev, ent->mins, ent->maxs, pos, ent, MASK_PLAYERSOLID);
-		if (tr.startsolid || tr.fraction < 1) {
-			Q_snprintf(mv_arc_why, sizeof(mv_arc_why), "%s%d/z%.0f/n%.1f%s", tr.startsolid ? "solid" : "hit", k, tr.endpos[2] - from[2], tr.plane.normal[2], tr.ent && tr.ent->client ? "/player" : "");
+	// the flight as it will be flown, steered (mv_steer): a wall met on the
+	// way up is slid up (the game clips the velocity into it; the steering
+	// puts it back), anything else stops it. A straight-line check refused
+	// every launch of a bot stood against the box face (10 Dec 2026)
+	vec3_t pos, nx;
+	VectorCopy(from, pos);
+	float vz = vz0, dt = 0.025f;
+	qboolean down = false;
+	for (int k = 0; k < 160 && !down; k++) {
+		float v[2];
+		mv_steer(pos, vz, to, g, v);
+		if (!v[0] && !v[1] && mv_fall_time(pos[2], vz, to[2] + 2, g) < 0) {
+			Q_snprintf(mv_arc_why, sizeof(mv_arc_why), "low%d", k);
 			return false;
 		}
-		VectorCopy(pos, prev);
+		nx[0] = pos[0] + v[0] * dt;
+		nx[1] = pos[1] + v[1] * dt;
+		nx[2] = pos[2] + vz * dt - 0.5f * g * dt * dt;
+		float nvz = vz - g * dt;
+		if (nvz < 0 && nx[2] <= to[2] + 2) {
+			nx[2] = to[2] + 2;      // down onto it
+			down = true;
+		}
+		trace_t tr = gi.trace(pos, ent->mins, ent->maxs, nx, ent, MASK_PLAYERSOLID);
+		if (tr.startsolid) {
+			Q_snprintf(mv_arc_why, sizeof(mv_arc_why), "solid%d", k);
+			return false;
+		}
+		if (tr.fraction < 1) {
+			if (fabsf(tr.plane.normal[2]) < 0.3f && vz > 0 && !down) {
+				// a wall on the way up: up along it
+				vec3_t upto = { pos[0], pos[1], nx[2] };
+				trace_t t2 = gi.trace(pos, ent->mins, ent->maxs, upto, ent, MASK_PLAYERSOLID);
+				if (t2.startsolid || t2.fraction < 1) {
+					Q_snprintf(mv_arc_why, sizeof(mv_arc_why), "wallup%d/z%.0f", k, pos[2] - from[2]);
+					return false;
+				}
+				VectorCopy(upto, nx);
+			} else if (tr.plane.normal[2] >= 0.7f && nvz < 0 && fabsf(tr.endpos[2] - to[2]) < 12) {
+				VectorCopy(tr.endpos, nx);      // down on the landing's floor
+				down = true;
+			} else {
+				Q_snprintf(mv_arc_why, sizeof(mv_arc_why), "hit%d/z%.0f/n%.1f%s", k, tr.endpos[2] - from[2], tr.plane.normal[2], tr.ent && tr.ent->client ? "/player" : "");
+				return false;
+			}
+		}
+		VectorCopy(nx, pos);
+		vz = nvz;
+	}
+	float miss = sqrtf((pos[0] - to[0]) * (pos[0] - to[0]) + (pos[1] - to[1]) * (pos[1] - to[1]));
+	if (!down || miss > 24) {
+		Q_snprintf(mv_arc_why, sizeof(mv_arc_why), "miss%.0f", miss);
+		return false;
 	}
 	VectorScale(d, vh, ent->velocity);
 	ent->velocity[2] = vz0;
 	ent->groundentity = NULL;
+	{
+		int me = ent - g_edicts;
+		if (me >= 1 && me <= MAX_CLIENTS)
+			VectorCopy(to, mv_bot[me].aim);
+	}
 	if (getenv("DN_POS"))   // ARC temporary
 		gi.dprintf("ARC %d c%d from %.0f %.0f %.0f to %.0f %.0f %.0f clear %.0f T %.2f vh %.0f vz %.0f\n", (int)level.framenum, (int)(ent - g_edicts), from[0], from[1], from[2], to[0], to[1], to[2], clear, T, vh, vz0);
 	return true;
@@ -590,9 +662,10 @@ static qboolean mv_dj_launch(edict_t *ent, const bot_move_t *m)
 	int me = ent - g_edicts;
 	if (gi.cvar("bot_dj_launch", "1", 0)->value <= 0 || !ent->groundentity || (ent->client && ent->client->leg_damage))
 		return false;     // (with leg damage a player cannot jump at all)
-	static const float clears[] = { DJ_CLEAR, 96, 140 };
+	// low ones last, for under a ceiling
+	static const float clears[] = { DJ_CLEAR, 96, 140, 24, 12 };
 	const char *how = NULL;
-	for (int c = 0; c < 3 && !how; c++)
+	for (int c = 0; c < 5 && !how; c++)
 		if (mv_arc(ent, m->b, clears[c]))
 			how = "arc";
 	vec3_t ledge;
@@ -663,8 +736,15 @@ static qboolean mv_jump(edict_t *ent, int me, const bot_move_t *m, bot_input_t *
 		}
 		if (mv_bot[me].launched) {
 			// a launched arc lands where it was aimed: no strafing on it
-			// (the keys pushed it past the roof it was put on)
+			// (the keys pushed it past the roof it was put on) - steered
+			// there, as its check flew it
 			ucmd->forwardmove = ucmd->sidemove = 0;
+			float v[2];
+			mv_steer(ent->s.origin, ent->velocity[2], mv_bot[me].aim, sv_gravity ? sv_gravity->value : 800, v);
+			if (v[0] || v[1]) {
+				ent->velocity[0] = v[0];
+				ent->velocity[1] = v[1];
+			}
 			return true;
 		}
 		// high enough to make the landing: no faster than comes down on it.
