@@ -279,9 +279,10 @@ static void OP_Load(void)
  * where the bot has the room for it.
  */
 static int op_time(int t0);
+static void op_origin(const op_frame_t *f, vec3_t o);
 
 #define FG_FRAMES       30
-#define FG_CHECK        10      // frames ahead the room is checked for
+#define FG_CHECK        6       // frames ahead the room is checked for
 #define FG_TRIES        12
 
 typedef struct {
@@ -302,6 +303,7 @@ static struct {
 	int     t0;
 	int     check_at;
 	int     pulse_at;
+	float   side;           // 1, or -1: the piece mirrored
 } fg_bot[MAX_CLIENTS + 1];
 
 static void FG_Load(const char *dir)
@@ -355,23 +357,23 @@ static void FG_Load(const char *dir)
 }
 
 // the piece's velocity at frame k against an aim of yaw
-static void fg_vel(const fg_piece_t *pc, int k, float yaw, vec3_t v)
+static void fg_vel(const fg_piece_t *pc, int k, float yaw, float side, vec3_t v)
 {
-	float a = DEG2RAD(yaw), fx = cosf(a), fy = sinf(a);
+	float a = DEG2RAD(yaw), fx = cosf(a), fy = sinf(a), r = pc->v[k][1] * side;
 	// forward (fx, fy), right (fy, -fx)
-	v[0] = pc->v[k][0] * fx + pc->v[k][1] * fy;
-	v[1] = pc->v[k][0] * fy - pc->v[k][1] * fx;
+	v[0] = pc->v[k][0] * fx + r * fy;
+	v[1] = pc->v[k][0] * fy - r * fx;
 	v[2] = pc->v[k][2];
 }
 
 // is there the room for frames t.. of the piece from here: the hull goes
 // where his did, with floor under it where he was on the ground
-static qboolean fg_room(edict_t *self, const fg_piece_t *pc, int t, float yaw)
+static qboolean fg_room(edict_t *self, const fg_piece_t *pc, int t, float yaw, float side)
 {
 	vec3_t at, v, to, down;
 	VectorCopy(self->s.origin, at);
 	for (int k = t; k < FG_FRAMES && k < t + FG_CHECK; k++) {
-		fg_vel(pc, k, yaw, v);
+		fg_vel(pc, k, yaw, side, v);
 		v[2] = 0;
 		VectorMA(at, 0.1f, v, to);
 		trace_t tr = gi.trace(at, self->mins, self->maxs, to, self, MASK_PLAYERSOLID);
@@ -402,16 +404,21 @@ static int fg_weapon(edict_t *self)
 	return self->s.modelindex2 == 255 ? (self->s.skinnum >> 8) & 255 : 0;
 }
 
-static int fg_choose(edict_t *self, float yaw)
+static int fg_choose(edict_t *self, float yaw, float *side)
 {
 	int w = fg_weapon(self);
 	float d = self->enemy ? Distance(self->s.origin, self->enemy->s.origin) : 500;
 	int range = d < 300 ? 0 : d < 800 ? 1 : 2;
-	// his weapon at his range, then his weapon at any, then any weapon at the range
-	for (int pass = 0; pass < 3; pass++) {
+	// his weapon at his range, then his weapon at any, then any weapon at
+	// the range; the last pass whether he was on the ground or not
+	for (int pass = 0; pass < 4; pass++) {
 		int tries = 0;
 		for (int t = 0; t < FG_TRIES; t++) {
 			int ww = w, rr = range;
+			if (pass == 3)
+				ww = fg.nby[w][range] ? w : -1;
+			if (ww < 0)
+				break;
 			if (pass == 1)
 				rr = rand() % 3;
 			else if (pass == 2) {
@@ -430,10 +437,18 @@ static int fg_choose(edict_t *self, float yaw)
 			tries++;
 			int pick = fg.by[ww][rr][rand() % fg.nby[ww][rr]];
 			// starting as the bot is: on the ground or not
-			if (!(fg.p[pick].flags[0] & OPF_GROUND) != !self->groundentity)
+			if (pass < 3 && !(fg.p[pick].flags[0] & OPF_GROUND) != !self->groundentity)
 				continue;
-			if (fg_room(self, &fg.p[pick], 0, yaw))
+			// as he moved, or mirrored
+			float s0 = (rand() & 1) ? 1 : -1;
+			if (fg_room(self, &fg.p[pick], 0, yaw, s0)) {
+				*side = s0;
 				return pick;
+			}
+			if (fg_room(self, &fg.p[pick], 0, yaw, -s0)) {
+				*side = -s0;
+				return pick;
+			}
 		}
 		(void)tries;
 	}
@@ -452,10 +467,10 @@ qboolean BOTLIB_FightRun(edict_t *self, bot_input_t *bi, usercmd_t *ucmd)
 	float yaw = bi->viewangles[YAW];
 	int t = fg_bot[me].piece >= 0 ? op_time(fg_bot[me].t0) : 0;
 	if (fg_bot[me].piece >= 0 && (t + 1 >= FG_FRAMES ||
-		(level.framenum >= fg_bot[me].check_at && !fg_room(self, &fg.p[fg_bot[me].piece], t, yaw))))
+		(level.framenum >= fg_bot[me].check_at && !fg_room(self, &fg.p[fg_bot[me].piece], t, yaw, fg_bot[me].side))))
 		fg_bot[me].piece = -1;
 	if (fg_bot[me].piece < 0) {
-		fg_bot[me].piece = fg_choose(self, yaw);
+		fg_bot[me].piece = fg_choose(self, yaw, &fg_bot[me].side);
 		if (getenv("DN_SEE"))   // SEE temporary
 			gi.dprintf("FIGHTP %d c%d w%d %s %d\n", (int)level.framenum, me, fg_weapon(self), fg_bot[me].piece >= 0 ? "piece" : "none", fg_bot[me].piece);
 		if (fg_bot[me].piece < 0)
@@ -468,7 +483,7 @@ qboolean BOTLIB_FightRun(edict_t *self, bot_input_t *bi, usercmd_t *ucmd)
 	const fg_piece_t *pc = &fg.p[fg_bot[me].piece];
 	int k = t + 1 < FG_FRAMES ? t + 1 : t;
 	vec3_t vd, v = { self->velocity[0], self->velocity[1], 0 }, wish;
-	fg_vel(pc, t, yaw, vd);
+	fg_vel(pc, t, yaw, fg_bot[me].side, vd);
 	vd[2] = 0;
 	float keys = BOTLIB_BestPush(v, vd, self->groundentity != NULL, wish);
 	ucmd->upmove = 0;
@@ -483,11 +498,170 @@ qboolean BOTLIB_FightRun(edict_t *self, bot_input_t *bi, usercmd_t *ucmd)
 	return true;
 }
 
+qboolean BOTLIB_FightActive(edict_t *self)
+{
+	int me = self - g_edicts;
+	return me >= 1 && me <= MAX_CLIENTS && fg_bot[me].piece >= 0;
+}
+
 void BOTLIB_FightDone(edict_t *self)
 {
 	int me = self - g_edicts;
 	if (me >= 1 && me <= MAX_CLIENTS)
 		fg_bot[me].piece = -1;
+}
+
+/*
+ * Where the players look: for each place (a FL_CELL cube) and each way of
+ * moving through it (eight headings, and stood), the mean of their view
+ * directions in the openings and flows. A bot the bot library is moving,
+ * with nobody in sight, turns its view to that - as a mouse turns - and
+ * its keys are turned the other way, so its path is the same.
+ */
+#define LF_HASH         (1 << 19)
+#define LF_STILL        8
+
+typedef struct {
+	long long key;          // -1 free
+	float   v[3];
+	int     n;
+} lf_cell_t;
+
+static lf_cell_t *lf;
+
+static long long lf_key(const vec3_t o, int oct)
+{
+	return (long long)fl_key(o[0], o[1], o[2]) * 16 + oct;
+}
+
+static lf_cell_t *lf_find(long long key, qboolean add)
+{
+	unsigned h = (unsigned)((unsigned long long)key * 11400714819323198485ull >> 45) & (LF_HASH - 1);
+	for (int i = 0; i < LF_HASH; i++, h = (h + 1) & (LF_HASH - 1)) {
+		if (lf[h].key == key)
+			return &lf[h];
+		if (lf[h].key == -1) {
+			if (!add)
+				return NULL;
+			lf[h].key = key;
+			return &lf[h];
+		}
+	}
+	return NULL;
+}
+
+static int lf_oct(float vx, float vy)
+{
+	if (vx * vx + vy * vy < 50 * 50)
+		return LF_STILL;
+	float a = atan2f(vy, vx);
+	return ((int)floorf(a / (M_PI / 4) + 8.5f)) & 7;
+}
+
+static void LF_Build(void)
+{
+	if (!lf && !(lf = malloc(sizeof(*lf) * LF_HASH)))
+		return;
+	for (int i = 0; i < LF_HASH; i++)
+		lf[i].key = -1;
+	int frames = 0;
+	for (int r = 0; r < op.count; r++) {
+		const op_run_t *run = &op.runs[r];
+		for (int k = 0; k + 1 < run->n; k++) {
+			const op_frame_t *a = &run->f[k], *b = &run->f[k + 1];
+			vec3_t o, ang, fwd;
+			op_origin(a, o);
+			int oct = lf_oct((b->o[0] - a->o[0]) * 10.0f, (b->o[1] - a->o[1]) * 10.0f);
+			lf_cell_t *c = lf_find(lf_key(o, oct), true);
+			if (!c)
+				continue;
+			if (!c->n)
+				VectorClear(c->v);
+			VectorSet(ang, a->pitch * 0.1f, a->yaw * 0.1f, 0);
+			AngleVectors(ang, fwd, NULL, NULL);
+			VectorAdd(c->v, fwd, c->v);
+			c->n++;
+			frames++;
+		}
+	}
+	gi.dprintf("bot look field: %d frames of the players' views\n", frames);
+}
+
+// the players' view here, moving this way: false if they never were
+static qboolean lf_view(const vec3_t o, int oct, vec3_t ang)
+{
+	vec3_t sum = { 0, 0, 0 };
+	int n = 0;
+	for (int dx = -1; dx <= 1; dx++)
+		for (int dy = -1; dy <= 1; dy++) {
+			vec3_t p = { o[0] + dx * FL_CELL, o[1] + dy * FL_CELL, o[2] };
+			lf_cell_t *c = lf_find(lf_key(p, oct), false);
+			if (!c || !c->n)
+				continue;
+			float w = (dx || dy) ? 1 : 3;
+			VectorMA(sum, w, c->v, sum);
+			n += c->n;
+		}
+	if (n < 3 || VectorLength(sum) < 1e-3f)
+		return false;
+	vectoangles(sum, ang);
+	if (ang[PITCH] > 180)
+		ang[PITCH] -= 360;
+	return true;
+}
+
+static struct {
+	int     at;             // the frame the view was last set, +1
+	float   yaw, pitch;
+} lf_bot[MAX_CLIENTS + 1];
+
+void BOTLIB_LookField(edict_t *self, bot_input_t *bi, usercmd_t *ucmd)
+{
+	static cvar_t *bot_lookfield;
+	int me = self - g_edicts;
+	if (!bot_lookfield)
+		bot_lookfield = gi.cvar("bot_lookfield", "1", 0);
+	if (me < 1 || me > MAX_CLIENTS || !lf || bot_lookfield->value <= 0 || self->bot.see_enemies)
+		return;
+	vec3_t ang;
+	if (!lf_view(self->s.origin, lf_oct(self->velocity[0], self->velocity[1]), ang))
+		return;
+	// from the view it had: the bot library's own may have jumped
+	float yaw = bi->viewangles[YAW], pitch = bi->viewangles[PITCH];
+	if (lf_bot[me].at == level.framenum) {
+		yaw = lf_bot[me].yaw;
+		pitch = lf_bot[me].pitch;
+	}
+	if (pitch > 180)
+		pitch -= 360;
+	float dy = anglemod(ang[YAW] - yaw + 180) - 180, dp = ang[PITCH] - pitch;
+	dy *= bot_lookfield->value * 0.35f;
+	dp *= 0.35f;
+	dy = dy > 30 ? 30 : dy < -30 ? -30 : dy;
+	dp = dp > 10 ? 10 : dp < -10 ? -10 : dp;
+	float new_yaw = anglemod(yaw + dy), new_pitch = pitch + dp;
+
+	// the keys turned back by as much: the same push in the world
+	vec3_t a0 = { 0, bi->viewangles[YAW], 0 }, a1 = { 0, new_yaw, 0 }, f0, r0, f1, r1, wish;
+	AngleVectors(a0, f0, r0, NULL);
+	AngleVectors(a1, f1, r1, NULL);
+	for (int i = 0; i < 3; i++)
+		wish[i] = f0[i] * ucmd->forwardmove + r0[i] * ucmd->sidemove;
+	float fm = DotProduct(wish, f1), sm = DotProduct(wish, r1);
+	float big = max(fabsf(fm), fabsf(sm));
+	if (big > SPEED_RUN) {
+		fm *= SPEED_RUN / big;
+		sm *= SPEED_RUN / big;
+	}
+	ucmd->forwardmove = fm;
+	ucmd->sidemove = sm;
+	bi->viewangles[YAW] = new_yaw;
+	bi->viewangles[PITCH] = new_pitch;
+	ucmd->angles[YAW] = ANGLE2SHORT(new_yaw);
+	ucmd->angles[PITCH] = ANGLE2SHORT(new_pitch);
+	lf_bot[me].at = level.framenum + 1;
+	lf_bot[me].yaw = new_yaw;
+	lf_bot[me].pitch = new_pitch;
 }
 
 static void OP_LoadAll(void)
@@ -503,6 +677,7 @@ static void OP_LoadAll(void)
 	Q_snprintf(dir, sizeof(dir), "./%s/%s/nav", *game->string ? game->string : "action", botdir->string);
 	FL_Load(dir);
 	FG_Load(dir);
+	LF_Build();
 }
 
 static void op_origin(const op_frame_t *f, vec3_t o)
@@ -526,7 +701,9 @@ static void op_let_go(edict_t *self, int me, const char *why)
 	pl_end(self, me, why);
 	op_bot[me].run = -1;
 	op_bot[me].lost = 0;
-	op_bot[me].retry_at = level.framenum + (was_flow ? FL_RETRY_LOST : FL_RETRY) * HZ / 10;
+	// players' movement first: the next piece at once (the bot library's
+	// paths are only for where there is none)
+	op_bot[me].retry_at = level.framenum + (was_flow ? 1 : FL_RETRY * HZ / 10);
 	// a fresh path from where it is now
 	self->bot.state = BOT_MOVE_STATE_NAV;
 	self->bot.goal_node = INVALID;
@@ -593,11 +770,12 @@ static qboolean fl_choose(edict_t *self, int me)
 		bot_flows = gi.cvar("bot_flows", "1", 0);
 	if (bot_flows->value <= 0 || !op.cell_key || op.count <= op.nopen)
 		return false;
-	if (!team_round_going || lights_camera_action > 0 || !self->groundentity || self->bot.see_enemies ||
+	if (!team_round_going || lights_camera_action > 0 || self->bot.see_enemies ||
 		BOTLIB_MoveBusy(self) || op_bot[me].retry_at > level.framenum) {
 		if (getenv("DN_OP") && op_bot[me].slow >= FL_SLOW && op_bot[me].slow % 10 == 0)   // OP temporary
 			gi.dprintf("FLNO %d c%d %s\n", (int)level.framenum, me, !team_round_going ? "noround" : lights_camera_action > 0 ? "lca" : !self->groundentity ? "air" :
 				self->bot.see_enemies ? "enemy" : BOTLIB_MoveBusy(self) ? "move" : "retry");
+		(void)0;
 		return false;
 	}
 
@@ -607,8 +785,8 @@ static qboolean fl_choose(edict_t *self, int me)
 	qboolean fleeing = BOTLIB_FleeFrom(self, flee);
 	qboolean stood = op_bot[me].slow >= FL_SLOW;
 	qboolean must_go = op_bot[me].slow >= FL_HOLD_MAX;
-	static int cand[1024], near[1024];
-	static float near_d[1024];
+	static int cand[4096], near[4096];
+	static float near_d[4096];
 	int nc = 0, nn = 0;
 	for (int dx = -2; dx <= 2; dx++)
 		for (int dy = -2; dy <= 2; dy++)
@@ -616,13 +794,25 @@ static qboolean fl_choose(edict_t *self, int me)
 				int h = fl_slot(fl_key(self->s.origin[0] + dx * FL_CELL, self->s.origin[1] + dy * FL_CELL, self->s.origin[2] + dz * FL_CELL), false);
 				if (h < 0)
 					continue;
-				for (int i = op.cell_head[h]; i >= 0 && nc < 1024 && nn < 1024; i = op.next[i]) {
+				for (int i = op.cell_head[h]; i >= 0 && nc < 4096 && nn < 4096; i = op.next[i]) {
 					const op_frame_t *f = op.runs[i].f;
 					const op_frame_t *fe = &f[op.runs[i].n - 1];
 					float ax = fabsf(f[0].o[0] - self->s.origin[0]), ay = fabsf(f[0].o[1] - self->s.origin[1]), az = fabsf(f[0].o[2] - self->s.origin[2]);
 					if (ax > FL_NEAR_XY || ay > FL_NEAR_XY || az > FL_NEAR_Z)
 						continue;
 					vec3_t a0 = { f[0].o[0], f[0].o[1], f[0].o[2] }, a1 = { fe->o[0], fe->o[1], fe->o[2] };
+					if (!self->groundentity) {
+						// in the air: only his pieces in the air too, going as it goes
+						if (f[0].flags & OPF_GROUND || ax > FL_START_XY || ay > FL_START_XY || az > FL_START_Z)
+							continue;
+						float dvx = (f[1].o[0] - f[0].o[0]) * 10.0f - self->velocity[0], dvy = (f[1].o[1] - f[0].o[1]) * 10.0f - self->velocity[1];
+						if (dvx * dvx + dvy * dvy > 150 * 150)
+							continue;
+						cand[nc++] = i;
+						continue;
+					}
+					if (!(f[0].flags & OPF_GROUND))
+						continue;       // on the ground: one he took up on the ground
 					if (must_go && Distance(a0, a1) < FL_HOLD_GO)
 						continue;       // stood long enough: somewhere else now
 					if (fleeing && Distance(a1, flee) < Distance(a0, flee) + 128)
@@ -634,7 +824,7 @@ static qboolean fl_choose(edict_t *self, int me)
 					qboolean heading = fleeing || (speed > 150 ? (ps >= 100 && DotProduct(pv, v) >= 0.5f * ps * speed) : ps <= 300);
 					if (here && heading)
 						cand[nc++] = i;
-					else if (stood || fleeing) {
+					else {      // a piece a little off, walked to: rather that than the bot library's way
 						near_d[nn] = Distance(a0, self->s.origin);
 						near[nn++] = i;
 					}
@@ -744,6 +934,15 @@ qboolean BOTLIB_PlanFlank(edict_t *self, edict_t *enemy)
 	int me = self - g_edicts;
 	if (me < 1 || me > MAX_CLIENTS || !op.cell_key || op.count <= op.nopen || !enemy)
 		return false;
+	static int pl_alloc;
+	if (pl_alloc < op.count) {
+		free(pl_cost);
+		free(pl_parent);
+		free(pl_depth);
+		free(pl_stamp);
+		pl_cost = NULL;
+		pl_alloc = op.count;
+	}
 	if (!pl_cost) {
 		pl_cost = malloc(sizeof(float) * op.count);
 		pl_parent = malloc(sizeof(int) * op.count);
@@ -1036,6 +1235,58 @@ float BOTLIB_BestPush(const vec3_t v, const vec3_t vd, qboolean ground, vec3_t w
 
 // The keys for this frame of the run: what puts the bot where the player
 // was the next frame, looking where he looked
+/*
+ * Where the keys cannot keep up with him - a jump higher or further than
+ * a bot's own makes, a speed it has not built up, a push off course -
+ * the bot is carried along his track: its velocity set to arrive where
+ * he was a frame on (the movement still runs it, so no wall is passed).
+ * "bot_track" 0: never; 1 (the default): only off his track or in his
+ * jumps; 2: always.
+ */
+#define TRACK_OFF_XY    24      // this far beside him: back on
+#define TRACK_OFF_Z     6       // in his jump, this far above or below
+
+static void op_track(edict_t *self, const op_run_t *r, int t, int k, const vec3_t pt, const vec3_t pk)
+{
+	static cvar_t *bot_track;
+	if (!bot_track)
+		bot_track = gi.cvar("bot_track", "1", 0);
+	if (bot_track->value <= 0 || k == t)
+		return;
+	const op_frame_t *ft = &r->f[t], *fk = &r->f[k];
+	float g = sv_gravity ? sv_gravity->value : 800;
+	float off_xy = sqrtf((pt[0] - self->s.origin[0]) * (pt[0] - self->s.origin[0]) + (pt[1] - self->s.origin[1]) * (pt[1] - self->s.origin[1]));
+	qboolean he_air = !(fk->flags & OPF_GROUND);
+	qboolean jump = he_air && (pk[2] > pt[2] + 4 || !(ft->flags & OPF_GROUND));
+	float off_z = pt[2] - self->s.origin[2];
+	qboolean always = bot_track->value >= 2;
+	qboolean fix_xy = always || off_xy > TRACK_OFF_XY || jump;
+	qboolean fix_z = he_air && (always || (jump && fabsf(off_z) > TRACK_OFF_Z) || (self->groundentity && pk[2] > self->s.origin[2] + 10));
+	if (!fix_xy && !fix_z)
+		return;
+	if (fix_xy) {
+		vec3_t v = { (pk[0] - self->s.origin[0]) * 10, (pk[1] - self->s.origin[1]) * 10, 0 };
+		float l = VectorLength(v);
+		if (l > 1000)
+			VectorScale(v, 1000 / l, v);
+		self->velocity[0] = v[0];
+		self->velocity[1] = v[1];
+	}
+	if (fix_z) {
+		// to his height a frame on, under gravity: dz = v T - g T^2 / 2
+		float vz = (pk[2] - self->s.origin[2]) * 10 + g * 0.05f;
+		if (self->groundentity && vz > 0 && vz < 200)
+			vz = 200;       // off the ground: the movement holds a body under 180 up to it
+		if (vz > 800)
+			vz = 800;
+		self->velocity[2] = vz;
+		if (vz > 0)
+			self->groundentity = NULL;
+	}
+	if (getenv("DN_OP"))    // OP temporary
+		gi.dprintf("TRACK %d c%d xy %.0f z %.0f %s%s\n", (int)level.framenum, (int)(self - g_edicts), off_xy, off_z, fix_xy ? "xy" : "", fix_z ? " z" : "");
+}
+
 void BOTLIB_OpeningRun(edict_t *self, bot_input_t *bi, usercmd_t *ucmd)
 {
 	int me = self - g_edicts;
@@ -1132,6 +1383,8 @@ void BOTLIB_OpeningRun(edict_t *self, bot_input_t *bi, usercmd_t *ucmd)
 	AngleVectors(angles, forward, right, NULL);
 	ucmd->forwardmove = keys * DotProduct(wish, forward);
 	ucmd->sidemove = keys * DotProduct(wish, right);
+
+	op_track(self, r, t, k, pt, pk);
 }
 
 // should this frame's steps press the jump afresh, to hop through a landing?

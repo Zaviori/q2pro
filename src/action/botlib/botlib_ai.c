@@ -863,12 +863,52 @@ void BOTLIB_BotInputToUserCommand(edict_t* ent, bot_input_t* bi, usercmd_t* ucmd
 		if (!ent->bot.see_enemies)
 			BOTLIB_FightDone(ent);
 		BOTLIB_Hop(ent, bi, ucmd, fired);
+		BOTLIB_LookField(ent, bi, ucmd);        // looking where the players look
 	}
 
-	// Air control
-	//if ((bi->actionflags & ACTION_JUMP) || (bi->actionflags & ACTION_HOLDJUMP))
-	//if (ent->groundentity == NULL)
-	if (bi->actionflags & ACTION_JUMP)
+	// the view as a hand on a mouse turns it: the bot library snaps it
+	// round in one frame, players seldom turn more than 45 degrees in a
+	// tenth of a second (0.1% of their frames turn 90 or more)
+	{
+		static float sent_yaw[MAX_CLIENTS + 1];
+		static int sent_at[MAX_CLIENTS + 1];
+		int me = ent - g_edicts;
+		if (me >= 1 && me <= MAX_CLIENTS && gi.cvar("bot_turnlimit", "1", 0)->value > 0) {
+			if (sent_at[me] == level.framenum) {      // turned last frame: from there
+				float want = bi->viewangles[YAW];
+				float d = anglemod(want - sent_yaw[me] + 180) - 180, ad = fabsf(d);
+				if (ad > 45) {
+					float lim = 45 + (ad - 45) * 0.3f;
+					if (lim > 80)
+						lim = 80;
+					float yaw = anglemod(sent_yaw[me] + (d > 0 ? lim : -lim));
+					// the keys turned back by as much: the same push in the world
+					vec3_t a0 = { 0, want, 0 }, a1 = { 0, yaw, 0 }, f0, r0, f1, r1, wish;
+					AngleVectors(a0, f0, r0, NULL);
+					AngleVectors(a1, f1, r1, NULL);
+					for (int i = 0; i < 3; i++)
+						wish[i] = f0[i] * ucmd->forwardmove + r0[i] * ucmd->sidemove;
+					float fm = DotProduct(wish, f1), sm = DotProduct(wish, r1);
+					float big = max(fabsf(fm), fabsf(sm));
+					if (big > SPEED_RUN) {
+						fm *= SPEED_RUN / big;
+						sm *= SPEED_RUN / big;
+					}
+					ucmd->forwardmove = fm;
+					ucmd->sidemove = sm;
+					bi->viewangles[YAW] = yaw;
+					ucmd->angles[YAW] = ANGLE2SHORT(yaw);
+				}
+			}
+			sent_yaw[me] = bi->viewangles[YAW];
+			sent_at[me] = level.framenum + 1;
+		}
+	}
+
+	// Air control: the bot library's - velocity written straight into the
+	// bot, up as well (jumps 60 high where a player's go 45). Off with the
+	// players' movement doing the moving ("bot_fakemoves 1" for the old)
+	if ((bi->actionflags & ACTION_JUMP) && gi.cvar("bot_fakemoves", "0", 0)->value > 0)
 		//if (0)
 	{
 		float wishspeed, addspeed, accelspeed, currentspeed;
@@ -1381,12 +1421,17 @@ end_think:
 		// on a new press only, and a frame's commands are all the same)
 		qboolean pulse = BOTLIB_OpeningPulse(self);
 		if (getenv("DN_POS") && self->health > 0 && team_round_going)    // POS temporary
-			gi.dprintf("POS %d c%d %.0f %.0f %.0f %.0f %d %d\n", (int)level.framenum, (int)(self - g_edicts), self->s.origin[0], self->s.origin[1], self->s.origin[2],
-				sqrtf(self->velocity[0] * self->velocity[0] + self->velocity[1] * self->velocity[1]), BOTLIB_OpeningActive(self), self->bot.see_enemies);
+			gi.dprintf("POS %d c%d %.0f %.0f %.0f %.0f %d %d %d\n", (int)level.framenum, (int)(self - g_edicts), self->s.origin[0], self->s.origin[1], self->s.origin[2],
+				sqrtf(self->velocity[0] * self->velocity[0] + self->velocity[1] * self->velocity[1]), BOTLIB_OpeningActive(self), self->bot.see_enemies, BOTLIB_FightActive(self));
 		for (int st = 0; st < steps; st++) {
 			ucmd.msec = msec / steps + (st < msec % steps ? 1 : 0);
-			if (pulse)
-				ucmd.upmove = (st & 1) ? SPEED_RUN : 0;
+			// jump as a player does through a hop: let go for a step after
+			// the takeoff, then hold - the first step that touches ground
+			// jumps again at once, and one that touches a ledge's top
+			// while still rising (under 180 up: half a body's height
+			// over the takeoff) adds 270 to what is left: a double jump
+			if (pulse || BOTLIB_MoveJumpHold(self))
+				ucmd.upmove = (self->client->ps.pmove.pm_flags & PMF_JUMP_HELD) ? 0 : SPEED_RUN;
 			ClientThink(self, &ucmd);
 			if (!self->inuse || self->health <= 0 || self->client->ps.pmove.pm_type != PM_NORMAL)
 				break;

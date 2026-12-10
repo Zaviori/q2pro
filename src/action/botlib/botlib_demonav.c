@@ -337,7 +337,7 @@ typedef struct dn_cand_s {
 } dn_cand_t;
 
 static dn_cand_t *dn_cand_head[DN_MOVE_HASH];
-static int dn_moves_jump, dn_moves_ladder, dn_moves_jump_rejected, dn_moves_ladder_rejected;
+static int dn_moves_double, dn_moves_jump, dn_moves_ladder, dn_moves_jump_rejected, dn_moves_ladder_rejected;
 
 static dn_cand_t *dn_cand(int kind, int from, int to)
 {
@@ -407,8 +407,11 @@ static qboolean dn_note_move(int from, int to, const vec3_t start, const vec3_t 
 // the curve and the aim. True if it comes down on the landing's floor
 // near it before anything else stops it.
 #define DN_STRAFE_GAIN  (0.7f * 171000)
-static qboolean dn_jump_lands(const vec3_t takeoff, const vec3_t landing, float speed)
+static qboolean dn_jump_lands(const vec3_t takeoff, const vec3_t landing, float speed, qboolean twice, qboolean *used)
 {
+    qboolean again = twice;
+    if (used)
+        *used = false;
     vec3_t pos, vel, next, dir;
     float g = sv_gravity ? sv_gravity->value : 800;
     const float dt = 0.025f;
@@ -433,6 +436,38 @@ static qboolean dn_jump_lands(const vec3_t takeoff, const vec3_t landing, float 
         trace_t tr = gi.trace(pos, (float *)dn_mins, (float *)dn_maxs, next, NULL, MASK_PLAYERSOLID);
         if (tr.startsolid)
             return false;
+        if (tr.fraction < 1 && tr.plane.normal[2] < 0.7f && again) {
+            // into an edge: the movement steps up onto it if its top is
+            // within a step of the feet; ground there while rising under
+            // 180 - and jump held - is a second jump, 270 on top: a
+            // double jump, off a ledge about half a body high
+            vec3_t up = { pos[0], pos[1], pos[2] + STEPSIZE }, upnext = { next[0], next[1], next[2] + STEPSIZE }, down;
+            trace_t tu = gi.trace(up, (float *)dn_mins, (float *)dn_maxs, upnext, NULL, MASK_PLAYERSOLID);
+            if (!tu.startsolid && tu.fraction == 1) {
+                VectorSet(down, upnext[0], upnext[1], upnext[2] - STEPSIZE - 1);
+                trace_t td = gi.trace(upnext, (float *)dn_mins, (float *)dn_maxs, down, NULL, MASK_PLAYERSOLID);
+                if (td.fraction < 1 && td.plane.normal[2] >= 0.7f && vel[2] <= 180) {
+                    VectorCopy(td.endpos, pos);
+                    vel[2] = vel[2] + 270 < 270 ? 270 : vel[2] + 270;
+                    again = false;
+                    if (used)
+                        *used = true;
+                    continue;
+                }
+            }
+        }
+        if (tr.fraction < 1 && tr.plane.normal[2] >= 0.7f && again && vel[2] <= 180 &&
+            !(sqrtf((tr.endpos[0] - landing[0]) * (tr.endpos[0] - landing[0]) + (tr.endpos[1] - landing[1]) * (tr.endpos[1] - landing[1])) < 48 &&
+              fabsf(tr.endpos[2] - landing[2]) < 32)) {
+            // down on a ledge on the way, still rising or about to fall: up again
+            VectorCopy(tr.endpos, pos);
+            pos[2] += 0.25f;
+            vel[2] = vel[2] + 270 < 270 ? 270 : vel[2] + 270;
+            again = false;
+            if (used)
+                *used = true;
+            continue;
+        }
         if (tr.fraction < 1) {
             float dxy = sqrtf((tr.endpos[0] - landing[0]) * (tr.endpos[0] - landing[0]) +
                               (tr.endpos[1] - landing[1]) * (tr.endpos[1] - landing[1]));
@@ -445,20 +480,32 @@ static qboolean dn_jump_lands(const vec3_t takeoff, const vec3_t landing, float 
     return false;
 }
 
-// the slowest run-up a 270 up jump lands from, or 0 if none under the cap
-static float dn_jump_speed(const vec3_t takeoff, const vec3_t landing, float cap)
+// the slowest run-up a 270 up jump lands from, or 0 if none under the
+// cap; failing that, one with a double jump off a ledge on the way (*twice)
+static float dn_jump_speed(const vec3_t takeoff, const vec3_t landing, float cap, qboolean *twice)
 {
     float g = sv_gravity ? sv_gravity->value : 800;
     float dz = landing[2] - takeoff[2];
-    float disc = 270 * 270 - 2 * g * dz;
-    if (disc < 0)
-        return 0;               // higher than a jump goes
-    float t = (270 + sqrtf(disc)) / g;
     float dxy = sqrtf((landing[0] - takeoff[0]) * (landing[0] - takeoff[0]) + (landing[1] - takeoff[1]) * (landing[1] - takeoff[1]));
-    // flat out it needs dxy / t; the strafing makes up some of it
-    for (float v = max(dxy / t * 0.6f, 60.0f); v <= cap; v += 15)
-        if (dn_jump_lands(takeoff, landing, v))
+    *twice = false;
+    float disc = 270 * 270 - 2 * g * dz;
+    if (disc >= 0) {
+        float t = (270 + sqrtf(disc)) / g;
+        // flat out it needs dxy / t; the strafing makes up some of it
+        for (float v = max(dxy / t * 0.6f, 60.0f); v <= cap; v += 15)
+            if (dn_jump_lands(takeoff, landing, v, false, NULL))
+                return v;
+    }
+    // two jumps reach 270^2 + (270 + 180)^2 over 2g at the most: ~160 up
+    if (dz > 160)
+        return 0;
+    for (float v = 60; v <= cap; v += 15) {
+        qboolean used;
+        if (dn_jump_lands(takeoff, landing, v, true, &used) && used) {
+            *twice = true;
             return v;
+        }
+    }
     return 0;
 }
 
@@ -468,7 +515,7 @@ static void dn_moves_finish(void)
     float cap = gi.cvar("nav_demos_jumpspeed", "300", 0)->value;   // a run; faster needs a hop chain lined up
 
     BOTLIB_MovesClear();
-    dn_moves_jump = dn_moves_ladder = dn_moves_jump_rejected = dn_moves_ladder_rejected = 0;
+    dn_moves_double = dn_moves_jump = dn_moves_ladder = dn_moves_jump_rejected = dn_moves_ladder_rejected = 0;
     for (int h = 0; h < DN_MOVE_HASH; h++) {
         for (dn_cand_t *c = dn_cand_head[h]; c; c = c->next) {
             if (c->count < DN_MOVE_VOTES)
@@ -490,12 +537,15 @@ static void dn_moves_finish(void)
                         walked = true;
                 if (walked)
                     continue;
-                m.speed = dn_jump_speed(m.a, m.b, cap);
+                qboolean twice;
+                m.speed = dn_jump_speed(m.a, m.b, cap, &twice);
                 if (!m.speed) {
                     dn_moves_jump_rejected++;
                     continue;
                 }
+                m.z2 = twice;       // a double jump: the bot holds jump through the rise
                 dn_moves_jump++;
+                dn_moves_double += twice;
             } else {
                 m.a[2] = c->z1 / c->count;
                 m.z2 = c->z2 / c->count;
@@ -879,12 +929,12 @@ void BOTLIB_NavFromDemos(int max_demos)
         "nav_demos: %d demos, %d trails, %d frames -> %d nodes, %d links\n"
         "  walk %d, crouch %d, drop %d, jump %d, long jump %d, double jump %d, ladder %d, water %d\n"
         "  left out: %d launches that would not make it, %d walks through walls, %d the bots' reachability test refused\n"
-        "  the players' own moves, for the bots: %d jumps (%d out of reach), %d ladders (%d not)\n"
+        "  the players' own moves, for the bots: %d jumps (%d of them double jumps, %d out of reach), %d ladders (%d not)\n"
         "  'sv nav_save' to keep it; the map's next load uses it\n",
         dn.demos, dn.trails, dn.samples, dn.nodes, dn.links,
         dn.walk, dn.crouch, dn.drop, dn.jump, dn.longjump, dn.highjump, dn.ladder, dn.water,
         dn.launch_rejected, dn.walk_rejected, dn.dc_rejected,
-        dn_moves_jump, dn_moves_jump_rejected, dn_moves_ladder, dn_moves_ladder_rejected);
+        dn_moves_jump, dn_moves_double, dn_moves_jump_rejected, dn_moves_ladder, dn_moves_ladder_rejected);
 }
 
 /*
@@ -1141,7 +1191,7 @@ static void op_write(int demos)
 #define FL_FRAMES       30
 #define FL_EVERY        5
 #define FL_CELL         96
-#define FL_PER_CELL     16
+#define FL_PER_CELL     32
 #define FL_HASH         65536
 
 typedef struct {
@@ -1205,8 +1255,8 @@ static void fl_trail(const mvp_demo_t *demo, const mvp_trail_t *t)
             f[i].pitch = (short)Q_rint(pitch * 10);
             f[i].flags = (st.ground ? OP_GROUND : 0) | (st.crouch ? OP_CROUCH : 0);
         }
-        if (!ok || !(f[0].flags & OP_GROUND))
-            continue;       // starts on the ground, where a bot can take it up
+        if (!ok)
+            continue;       // (a piece may start in the air: a hop chain goes on through it)
 
         vec3_t o = { f[0].o[0], f[0].o[1], f[0].o[2] };
         fl_cell_t *c = fl_cell(fl_key(o));
@@ -1273,7 +1323,7 @@ static void fl_write(void)
 #define FG_LEAD         3       // frames before the shot it starts
 #define FG_GAP          15
 #define FG_AIM          25      // degrees
-#define FG_MAX          30000
+#define FG_MAX          100000
 
 typedef struct {
     byte    weapon, range;

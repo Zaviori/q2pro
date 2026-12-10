@@ -2001,6 +2001,11 @@ void CenterPrintAll (const char *msg)
 	edict_t *ent;
 
 	gi.cprintf (NULL, PRINT_HIGH, "%s\n", msg);	// so it goes to the server console...
+	// bots only: the bots get no centerprints, so a demo of their game
+	// would have no rounds - put LIGHTS and ACTION! in it as a print
+	if (!strncmp(msg, "LIGHTS", 6) || !strncmp(msg, "ACTION", 6))
+		if (gi.cvar("bot_demo_marks", "0", 0)->value)
+			gi.bprintf(PRINT_HIGH, "%s\n", msg);
 
 	for (i = 0; i < game.maxclients; i++)
 	{

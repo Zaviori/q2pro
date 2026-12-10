@@ -565,6 +565,17 @@ qboolean BOTLIB_MoveRun(edict_t *ent, bot_input_t *bi, usercmd_t *ucmd)
 }
 
 // is a move under way (no side effects: the think asks it before the input)
+// a double jump in flight, still rising: jump held (after a step's
+// release) so the ledge's touch jumps again
+qboolean BOTLIB_MoveJumpHold(edict_t *ent)
+{
+	int me = ent - g_edicts;
+	if (me < 1 || me > MAX_CLIENTS || !mv.count || mv_bot[me].move < 0 || mv_bot[me].move >= mv.count)
+		return false;
+	const bot_move_t *m = &mv.moves[mv_bot[me].move];
+	return m->kind == BOT_MOVE_JUMP && m->z2 > 0 && mv_bot[me].phase == MV_FLIGHT && ent->velocity[2] > -50;
+}
+
 qboolean BOTLIB_MoveBusy(edict_t *ent)
 {
 	int me = ent - g_edicts;

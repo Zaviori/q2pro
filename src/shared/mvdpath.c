@@ -29,7 +29,7 @@ reads the same demos in python:
 #define MVD_MAGIC_STR       "MVD2"
 #define MVD_PROTOCOL        37
 #define MVD_VERSION_FLAGS   2012        // from this version the flags are a word of their own
-#define MVF_EXTLIMITS_BIT   1
+#define MVF_EXTLIMITS_BIT   4           // MVF_EXTLIMITS (bit 0 is MVF_NOMSGS)
 
 enum {
     mvd_nop = 1,
@@ -544,6 +544,10 @@ static bool open_round(parser_t *ps)
         ps->bufcount[slot] = 0;
         ps->alive[slot] = false;
         ps->kill_count[slot] = 0;
+#ifdef MVP_DEBUG
+        if (ps->ps[slot].inuse || ps->es[slot + 1].inuse)
+            fprintf(stderr, "lights f%d slot %d ps.inuse %d pm_type %d es.inuse %d skin %s\n", ps->frame, slot, ps->ps[slot].inuse, ps->ps[slot].pm_type, ps->es[slot + 1].inuse, ps->skins[slot]);
+#endif
         if (!in_play(ps, slot))
             continue;
         // the team by the skin: the first skin met is team 0, the other 1
@@ -768,6 +772,7 @@ static bool parse_block(parser_t *ps, rd_t *r, char *err, size_t errlen)
             rd_byte(r);
             rd_string(r, text, sizeof(text));
             // kept for the deaths of this block: the obituary names the killer
+            centerprint(ps, text);     // a bots' test game marks its rounds this way (bot_demo_marks)
             if (strlen(ps->prints) + strlen(text) + 2 < sizeof(ps->prints)) {
                 Q_strlcat(ps->prints, text, sizeof(ps->prints));
                 Q_strlcat(ps->prints, "\n", sizeof(ps->prints));
