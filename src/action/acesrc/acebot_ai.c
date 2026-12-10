@@ -1170,7 +1170,7 @@ static qboolean bot_takes_fight(edict_t *self, edict_t *other)
 		if (r < bot_flank->value * (them > us ? 1.5f : 1) && dist > 400 && BOTLIB_PlanFlank(self, other)) {
 			what = "flank";
 			keep = 20;      // till the flank is done (it clears this)
-		} else if (current_round_length < 20 * HZ && r > 1 - bot_avoid->value * (them > us ? 1.5f : 1)) {
+		} else if (current_round_length < gi.cvar("bot_huntlate", "8", 0)->value * HZ && r > 1 - bot_avoid->value * (them > us ? 1.5f : 1)) {
 			// (late in the round nobody lets a man be: they are looking for him)
 			what = "let be";
 			keep = BOT_AVOID_MIN + random() * (BOT_AVOID_MAX - BOT_AVOID_MIN);

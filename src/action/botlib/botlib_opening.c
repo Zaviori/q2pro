@@ -912,7 +912,7 @@ static qboolean fl_choose(edict_t *self, int me)
 		bot_hunt = gi.cvar("bot_hunt", "0.7", 0);
 	// late in the round the players go looking: certain from 20 s on
 	float hunt = bot_hunt->value;
-	qboolean late = current_round_length > 20 * HZ;
+	qboolean late = current_round_length > gi.cvar("bot_huntlate", "8", 0)->value * HZ;
 	if (late && hunt > 0)
 		hunt = 1;
 	if (late && !fleeing && nn > 0) {
