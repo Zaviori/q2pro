@@ -448,6 +448,7 @@ qboolean BOTLIB_FightActive(edict_t *self);
 qboolean BOTLIB_MoveJumpHold(edict_t *ent);
 qboolean BOTLIB_MoveTooHard(edict_t *ent, int from, int to);
 void BOTLIB_SkillLoadout(edict_t *self);
+void BOTLIB_ChooseLoadout(edict_t *ent);
 void BOTLIB_SkillSpread(const float *diff, size_t stride, int n, char *out, size_t size);
 float BOTLIB_PathSkillCap(edict_t *self);
 float BOTLIB_SkillLevel(edict_t *self);

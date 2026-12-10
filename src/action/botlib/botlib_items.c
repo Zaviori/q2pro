@@ -284,4 +284,25 @@ void BOTLIB_SkillLoadout(edict_t *self)
 	}
 	if (skill > 5 && ITF_ALLOWED(KEV_NUM))
 		ACEAI_Cmd_Choose_Item_Num(self, KEV_NUM);
+	if (getenv("DN_POS"))   // LOADOUT temporary
+		gi.dprintf("LOADOUT %d c%d skill %.1f overall %.1f w %d item %d\n", (int)level.framenum, (int)(self - g_edicts), skill, self->bot.skill.overall,
+			self->client->pers.chosenWeapon ? self->client->pers.chosenWeapon->typeNum : -1, self->client->pers.chosenItem ? self->client->pers.chosenItem->typeNum : -1);
+}
+
+// The whole choice, weapon and item, as a bot makes it on joining - and
+// again for every bot when !botskill changes the skill (the choice is
+// only made once: the bots kept their weapons after it)
+void BOTLIB_ChooseLoadout(edict_t *ent)
+{
+	if (!bot_personality->value) {
+		BOTLIB_SmartWeaponSelection(ent); // This is an excellent way to choose good weapon variety
+	} else {
+		// If using personalities, they have their own weapon/item preferences
+		BOTLIB_BotPersonalityChooseWeapon(ent);
+		if (item_kit_mode->value)
+			BOTLIB_BotPersonalityChooseItemKit(ent);
+		else
+			BOTLIB_BotPersonalityChooseItem(ent);
+	}
+	BOTLIB_SkillLoadout(ent);
 }

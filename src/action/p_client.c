@@ -3262,17 +3262,7 @@ void PutClientInServer(edict_t * ent)
 		if (ent->bot.bot_type == BOT_TYPE_BOTLIB) // BOTLIB
 		{
 			BOTLIB_Init(ent); // Initialize all the bot variables
-			if (!bot_personality->value) {
-				BOTLIB_SmartWeaponSelection(ent); // This is an excellent way to choose good weapon variety
-			} else {
-				// If using personalities, they have their own weapon/item preferences
-				BOTLIB_BotPersonalityChooseWeapon(ent);
-				if (item_kit_mode->value)
-					BOTLIB_BotPersonalityChooseItemKit(ent);
-				else
-					BOTLIB_BotPersonalityChooseItem(ent);
-			}
-			BOTLIB_SkillLoadout(ent);
+			BOTLIB_ChooseLoadout(ent);
 			// gi.dprintf("Bot %s has chosen %s and %s\n", 
 			// 	ent->client->pers.netname, 
 			// 	PrintWeaponName(ent->client->pers.chosenWeapon->typeNum),
