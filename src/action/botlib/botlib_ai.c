@@ -927,9 +927,22 @@ void BOTLIB_BotInputToUserCommand(edict_t* ent, bot_input_t* bi, usercmd_t* ucmd
 	if (ent->bot.see_enemies) {
 		float sd = gi.cvar("bot_aimjitter", "1", 0)->value;
 		if (sd > 0) {
+			// a slow drift, not new noise each frame: the aim pulled each
+			// frame's kick back the next, and the view shook (turning back
+			// on itself in 34% of fight frames, players' 12%)
+			static float drift_y[MAX_CLIENTS + 1], drift_p[MAX_CLIENTS + 1];
+			int me = ent - g_edicts;
 			float u1 = max(random(), 1e-6f), u2 = random();
 			float r = sqrtf(-2 * logf(u1));
-			float ky = sd * r * cosf(2 * M_PI * u2), kp = sd * 0.5f * r * sinf(2 * M_PI * u2);
+			float ky = 0, kp = 0;
+			if (me >= 1 && me <= MAX_CLIENTS) {
+				float ny = drift_y[me] * 0.85f + sd * 0.5f * r * cosf(2 * M_PI * u2);
+				float np = drift_p[me] * 0.85f + sd * 0.25f * r * sinf(2 * M_PI * u2);
+				ky = ny - drift_y[me];
+				kp = np - drift_p[me];
+				drift_y[me] = ny;
+				drift_p[me] = np;
+			}
 			vec3_t a0 = { 0, bi->viewangles[YAW], 0 }, a1 = { 0, bi->viewangles[YAW] + ky, 0 }, f0, r0, f1, r1, wish;
 			AngleVectors(a0, f0, r0, NULL);
 			AngleVectors(a1, f1, r1, NULL);

@@ -1533,7 +1533,7 @@ static void op_track(edict_t *self, const op_run_t *r, int t, int k, const vec3_
 	}
 	if (fix_xy) {
 		// his velocity, and of the way back to him "bot_track_gain"/10 a frame
-		float gain = gi.cvar("bot_track_gain", "5", 0)->value;
+		float gain = gi.cvar("bot_track_gain", "3", 0)->value;
 		vec3_t c = { (pt[0] - self->s.origin[0]) * gain, (pt[1] - self->s.origin[1]) * gain, 0 };
 		if (smooth) {
 			float cl = VectorLength(c);
@@ -1649,12 +1649,20 @@ void BOTLIB_OpeningRun(edict_t *self, bot_input_t *bi, usercmd_t *ucmd)
 
 	// the velocity he had over the next frame, and the way back onto his track
 	vec3_t back = { (pt[0] - self->s.origin[0]) * OP_CATCH_UP, (pt[1] - self->s.origin[1]) * OP_CATCH_UP, 0 };
+	// with the tracking on, it puts the bot back on his track already: the
+	// keys pulling back as well overshot, and the bot shook (acceleration
+	// turning about in 46% of frames in a piece, players' 25%)
+	if (gi.cvar("bot_track", "2", 0)->value >= 2 && gi.cvar("bot_track_smooth", "1", 0)->value > 0)
+		VectorClear(back);
 	float bl = VectorLength(back);
 	if (bl > OP_CATCH_MAX)
 		VectorScale(back, OP_CATCH_MAX / bl, back);
 	for (int i = 0; i < 2; i++)
 		vd[i] = (pk[i] - pt[i]) * 10 + back[i];
 	vd[2] = 0;
+	// the tracking first: the keys then go from the velocity it set (worked
+	// out from the one before, they pushed on past it and the bot shook)
+	op_track(self, r, t, k, pt, pk);
 	VectorSet(v, self->velocity[0], self->velocity[1], 0);
 	float want = VectorLength(vd);
 
@@ -1691,8 +1699,6 @@ void BOTLIB_OpeningRun(edict_t *self, bot_input_t *bi, usercmd_t *ucmd)
 	AngleVectors(angles, forward, right, NULL);
 	ucmd->forwardmove = keys * DotProduct(wish, forward);
 	ucmd->sidemove = keys * DotProduct(wish, right);
-
-	op_track(self, r, t, k, pt, pk);
 }
 
 // should this frame's steps press the jump afresh, to hop through a landing?
