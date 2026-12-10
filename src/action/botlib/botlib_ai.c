@@ -897,6 +897,29 @@ void BOTLIB_BotInputToUserCommand(edict_t* ent, bot_input_t* bi, usercmd_t* ucmd
 		BOTLIB_CrouchField(ent, ucmd);          // and crouched where they crouch
 	}
 
+	// a hand at rest: a correction of under "bot_aimhold" degrees is not
+	// made this frame (players hold the view still in 61% of their fight
+	// frames, the bots 50%)
+	{
+		static float held_yaw[MAX_CLIENTS + 1], held_pitch[MAX_CLIENTS + 1];
+		static int held_at[MAX_CLIENTS + 1];
+		int me = ent - g_edicts;
+		float hold = gi.cvar("bot_aimhold", "2.5", 0)->value;
+		if (me >= 1 && me <= MAX_CLIENTS) {
+			if (ent->bot.see_enemies && hold > 0 && held_at[me] == level.framenum - 1 &&
+				fabsf(anglemod(bi->viewangles[YAW] - held_yaw[me] + 180) - 180) < hold &&
+				fabsf(bi->viewangles[PITCH] - held_pitch[me]) < hold) {
+				bi->viewangles[YAW] = held_yaw[me];
+				bi->viewangles[PITCH] = held_pitch[me];
+				ucmd->angles[YAW] = ANGLE2SHORT(bi->viewangles[YAW]);
+				ucmd->angles[PITCH] = ANGLE2SHORT(bi->viewangles[PITCH]);
+			}
+			held_yaw[me] = bi->viewangles[YAW];
+			held_pitch[me] = bi->viewangles[PITCH];
+			held_at[me] = level.framenum;
+		}
+	}
+
 	// a hand on the mouse in a fight: never dead still on him - small
 	// corrections over and under every frame ("bot_aimjitter", degrees, the
 	// spread of a frame's kick; the bot library's aim pulls it back). Bots
@@ -1526,10 +1549,10 @@ end_think:
 		// on a new press only, and a frame's commands are all the same)
 		qboolean pulse = BOTLIB_OpeningPulse(self);
 		if (getenv("DN_POS") && self->health > 0 && team_round_going)    // POS temporary
-			gi.dprintf("POS %d c%d %.0f %.0f %.0f %.0f %d %d %d %d %d %d %.0f %.1f %.1f\n", (int)level.framenum, (int)(self - g_edicts), self->s.origin[0], self->s.origin[1], self->s.origin[2],
+			gi.dprintf("POS %d c%d %.0f %.0f %.0f %.0f %d %d %d %d %d %d %.0f %.1f %.1f %d %d\n", (int)level.framenum, (int)(self - g_edicts), self->s.origin[0], self->s.origin[1], self->s.origin[2],
 				sqrtf(self->velocity[0] * self->velocity[0] + self->velocity[1] * self->velocity[1]), BOTLIB_OpeningActive(self), self->bot.see_enemies, BOTLIB_FightActive(self),
 				(ucmd.buttons & BUTTON_ATTACK) != 0, self->bot.enemy_in_xhair, self->client->weaponstate, self->bot.enemy_dist,
-				SHORT2ANGLE(ucmd.angles[YAW]), SHORT2ANGLE(ucmd.angles[PITCH]));
+				SHORT2ANGLE(ucmd.angles[YAW]), SHORT2ANGLE(ucmd.angles[PITCH]), self->enemy ? (int)(self->enemy - g_edicts) : 0, BOTLIB_MoveActive(self));
 		for (int st = 0; st < steps; st++) {
 			ucmd.msec = msec / steps + (st < msec % steps ? 1 : 0);
 			// jump as a player does through a hop: let go for a step after
