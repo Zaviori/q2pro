@@ -177,6 +177,9 @@ static void mv_rate(void)
 	}
 	free(raw);
 	gi.dprintf("mv_rate: %d moves rated for %s, %d above a skill 7 bot's\n", mv.count, level.mapname, hard);
+	char spread[256];
+	BOTLIB_SkillSpread(mv.diff, sizeof(float), mv.count, spread, sizeof(spread));
+	gi.dprintf("mv_rate: by the least bot skill that takes them -%s\n", spread);
 }
 
 // is the link from->to one of the players' jumps too hard for this bot

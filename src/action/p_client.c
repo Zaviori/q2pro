@@ -3272,6 +3272,7 @@ void PutClientInServer(edict_t * ent)
 				else
 					BOTLIB_BotPersonalityChooseItem(ent);
 			}
+			BOTLIB_SkillLoadout(ent);
 			// gi.dprintf("Bot %s has chosen %s and %s\n", 
 			// 	ent->client->pers.netname, 
 			// 	PrintWeaponName(ent->client->pers.chosenWeapon->typeNum),

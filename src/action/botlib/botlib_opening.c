@@ -40,6 +40,7 @@ typedef struct {
 	float       diff;       // how hard: the share of the map's pieces easier than it (op_rate_all)
 	byte        dj, jumps;  // double jumps, jumps
 	byte        fast;       // longest run at DF_FAST or more, frames
+	byte        wc;         // the weapon class the player carried (botlib_demonav.c's dn_wclass), 0 unknown
 } op_run_t;
 
 static struct {
@@ -134,11 +135,12 @@ static void FL_Load(const char *dir)
 	FILE *f = fopen(path, "rb");
 	if (!f)
 		return;
-	if (fread(head, sizeof(head), 1, f) != 1 || head[0] != 0x31574c46 || head[1] <= 0 || head[1] > 1000000 || head[2] < 2 || head[2] > 600) {
+	if (fread(head, sizeof(head), 1, f) != 1 || (head[0] != 0x31574c46 && head[0] != 0x32574c46) || head[1] <= 0 || head[1] > 1000000 || head[2] < 2 || head[2] > 600) {
 		fclose(f);
 		return;
 	}
 	int n = head[1], frames = head[2];
+	qboolean tagged = head[0] == 0x32574c46;    // FLW2: a weapon class byte before each piece
 	op_run_t *runs = realloc(op.runs, sizeof(*runs) * (op.count + n));
 	if (!runs) {
 		fclose(f);
@@ -156,6 +158,9 @@ static void FL_Load(const char *dir)
 		op.cell_key[i] = op.cell_head[i] = -1;
 	int got = 0;
 	for (int i = 0; i < n; i++) {
+		byte wc = 0;
+		if (tagged && fread(&wc, 1, 1, f) != 1)
+			break;
 		op_frame_t *fr = malloc(sizeof(*fr) * frames);
 		if (!fr)
 			break;
@@ -177,8 +182,10 @@ static void FL_Load(const char *dir)
 			break;
 		}
 		int idx = op.count;
+		memset(&op.runs[idx], 0, sizeof(op.runs[idx]));
 		op.runs[idx].n = frames;
 		op.runs[idx].f = fr;
+		op.runs[idx].wc = wc;
 		int h = fl_slot(fl_key(fr[0].o[0], fr[0].o[1], fr[0].o[2]), true);
 		if (h < 0) {
 			free(fr);
@@ -240,6 +247,11 @@ static void OP_Load(void)
 			continue;
 
 		char *p = line, *e;
+		long wc = 0;
+		if (*p == 'w') {    // the weapon class first, in a file that has them
+			wc = strtol(p + 1, &e, 10);
+			p = e;
+		}
 		long n = strtol(p, &e, 10);
 		if (e == p || n < 2 || n > 1000)
 			continue;
@@ -273,6 +285,7 @@ static void OP_Load(void)
 		}
 		op.runs[op.count].n = n;
 		op.runs[op.count].f = fr;
+		op.runs[op.count].wc = (byte)(wc & 255);
 		op.count++;
 	}
 	free(line);
@@ -869,6 +882,9 @@ static void op_rate_all(void)
 		plain++;
 	gi.dprintf("op_rate: %d pieces rated for %s: %d with a double jump, %d with 2 s or more at %d u/s, %d plain (rated 0)\n",
 		op.count, level.mapname, withdj, fast2, DF_FAST, plain);
+	char spread[256];
+	BOTLIB_SkillSpread(&op.runs[0].diff, sizeof(op.runs[0]), op.count, spread, sizeof(spread));
+	gi.dprintf("op_rate: by the least bot skill that takes them -%s\n", spread);
 	free(raw);
 	free(sorted);
 }
@@ -886,6 +902,24 @@ float BOTLIB_SkillLevel(edict_t *self)
 }
 
 // the hardest rating a bot of its skill takes up (2: any)
+// how many of n ratings (diff, stride bytes apart) each bot skill 0-10 is the
+// least that takes, as BOTLIB_PathSkillCap allows them; "none" past 10
+void BOTLIB_SkillSpread(const float *diff, size_t stride, int n, char *out, size_t size)
+{
+	float base = gi.cvar("bot_pathskill_base", "0.3", 0)->value, step = gi.cvar("bot_pathskill_step", "0.07", 0)->value;
+	int by[12] = { 0 };
+	for (int i = 0; i < n; i++) {
+		float d = *(const float *)((const byte *)diff + i * stride);
+		int k = 0;
+		while (k <= 10 && d > base + k * step)
+			k++;
+		by[k]++;
+	}
+	*out = 0;
+	for (int k = 0; k <= 11; k++)
+		Q_strlcat(out, k <= 10 ? va(" %d:%d", k, by[k]) : va(" none:%d", by[k]), size);
+}
+
 float BOTLIB_PathSkillCap(edict_t *self)
 {
 	static cvar_t *on, *base, *step;
@@ -903,6 +937,61 @@ float BOTLIB_PathSkillCap(edict_t *self)
 static qboolean op_allowed(edict_t *self, int i)
 {
 	return op.runs[i].diff <= BOTLIB_PathSkillCap(self);
+}
+
+/*
+ * The bot's weapon class, as dn_wclass files the players': the primary it
+ * chose for the round, else the one in hand. Snipers and M4 players take
+ * very different ways; a bot plays the ways of the players who carried
+ * what it carries, where there are any (bot_wpaths, the chance it insists).
+ */
+static int op_wclass_of(int w)
+{
+	switch (w) {
+	case SNIPER_NUM: return 1;
+	case MP5_NUM: case M4_NUM: return 2;
+	case M3_NUM: case HC_NUM: return 3;
+	case MK23_NUM: case DUAL_NUM: case KNIFE_NUM: return 4;
+	}
+	return 0;
+}
+
+static int op_wclass(edict_t *self)
+{
+	if (!self->client)
+		return 0;
+	if (self->client->pers.chosenWeapon) {
+		int c = op_wclass_of(self->client->pers.chosenWeapon->typeNum);
+		if (c)
+			return c;
+	}
+	return self->client->weapon ? op_wclass_of(self->client->weapon->typeNum) : 0;
+}
+
+// keep only the pieces of its weapon class, if any of them are, and their
+// distances alongside (dist may be NULL): how many are left
+static int op_by_weapon(edict_t *self, int *list, float *dist, int n)
+{
+	static cvar_t *bot_wpaths;
+	if (!bot_wpaths)
+		bot_wpaths = gi.cvar("bot_wpaths", "1", 0);
+	int wc = op_wclass(self);
+	if (!wc || n < 2 || bot_wpaths->value <= 0 || random() >= bot_wpaths->value)
+		return n;
+	int m = 0;
+	for (int c = 0; c < n; c++)
+		if (op.runs[list[c]].wc == wc)
+			m++;
+	if (!m)
+		return n;
+	m = 0;
+	for (int c = 0; c < n; c++)
+		if (op.runs[list[c]].wc == wc) {
+			if (dist)
+				dist[m] = dist[c];
+			list[m++] = list[c];
+		}
+	return m;
 }
 
 static void OP_LoadAll(void)
@@ -988,11 +1077,12 @@ static void op_choose(edict_t *self, int me)
 	}
 	if (!nc)
 		return;
+	nc = op_by_weapon(self, cand, NULL, nc);
 	int pick = cand[rand() % nc];
 	op_taken_at[pick] = t0;
 	op_bot[me].run = pick;
 	if (getenv("DN_OP"))    // DIFF temporary
-		gi.dprintf("DIFF %d c%d %.2f dj %d fast %d skill %.1f\n", (int)level.framenum, me, op.runs[pick].diff, op.runs[pick].dj, op.runs[pick].fast, self->bot.skill.overall);
+		gi.dprintf("DIFF %d c%d %.2f dj %d fast %d skill %.1f wc %d/%d\n", (int)level.framenum, me, op.runs[pick].diff, op.runs[pick].dj, op.runs[pick].fast, self->bot.skill.overall, op.runs[pick].wc, op_wclass(self));
 	op_bot[me].t0 = t0;
 	op_bot[me].lost = 0;
 }
@@ -1146,6 +1236,8 @@ static qboolean fl_choose(edict_t *self, int me)
 					}
 				}
 			}
+	nc = op_by_weapon(self, cand, NULL, nc);
+	nn = op_by_weapon(self, near, near_d, nn);
 	int pick = -1;
 	qboolean walk = false;
 	static cvar_t *bot_hunt;
@@ -1261,7 +1353,7 @@ static qboolean fl_choose(edict_t *self, int me)
 	}
 	op_bot[me].run = pick;
 	if (getenv("DN_OP"))    // DIFF temporary
-		gi.dprintf("DIFF %d c%d %.2f dj %d fast %d skill %.1f\n", (int)level.framenum, me, op.runs[pick].diff, op.runs[pick].dj, op.runs[pick].fast, self->bot.skill.overall);
+		gi.dprintf("DIFF %d c%d %.2f dj %d fast %d skill %.1f wc %d/%d\n", (int)level.framenum, me, op.runs[pick].diff, op.runs[pick].dj, op.runs[pick].fast, self->bot.skill.overall, op.runs[pick].wc, op_wclass(self));
 	op_bot[me].t0 = level.framenum;
 	op_bot[me].lost = 0;
 	op_bot[me].approach = walk;

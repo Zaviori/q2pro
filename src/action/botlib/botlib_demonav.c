@@ -1084,10 +1084,56 @@ typedef struct {
 typedef struct {
     int         n;
     op_frame_t  *f;
+    byte        wc;             // his weapon class (dn_wclass)
 } op_run_t;
 
 static op_run_t *op_runs;
 static int op_count;
+
+/*
+ * The weapon a player carried in a round, as a class: snipers, M4 and MP5
+ * players and shotgun and hand cannon players run very different ways.
+ * The primary he held most frames of the trail; failing any, the pistols'
+ * and knives' class. 0: nothing held. botlib_opening.c has the same
+ * classes for a bot's weapon.
+ */
+enum { WC_NONE, WC_SNIPER, WC_RIFLE, WC_CLOSE, WC_LIGHT, WC_COUNT };
+
+static int dn_wclass_of(int w)
+{
+    switch (w) {
+    case 6: return WC_SNIPER;           // as the vwep numbers them: the items' typeNum
+    case 2: case 3: return WC_RIFLE;    // MP5, M4
+    case 4: case 5: return WC_CLOSE;    // M3, hand cannon
+    case 1: case 7: case 8: return WC_LIGHT;    // MK23, dual, knife
+    }
+    return WC_NONE;
+}
+
+static int dn_wclass(const mvp_demo_t *demo, const mvp_trail_t *t)
+{
+    int held[256] = { 0 };
+    for (int i = 0; i < t->count; i++)
+        held[demo->samples[t->first + i].weapon]++;
+    int best = 0, bw = 0;
+    for (int w = 1; w < 256; w++) {
+        int c = dn_wclass_of(w);
+        if (c == WC_NONE || c == WC_LIGHT)
+            continue;
+        if (held[w] > best) {
+            best = held[w];
+            bw = w;
+        }
+    }
+    if (best)
+        return dn_wclass_of(bw);
+    for (int w = 1; w < 256; w++)
+        if (dn_wclass_of(w) == WC_LIGHT && held[w] > best) {
+            best = held[w];
+            bw = w;
+        }
+    return dn_wclass_of(bw);
+}
 
 static int op_trail(const mvp_demo_t *demo, const mvp_trail_t *t)
 {
@@ -1150,6 +1196,7 @@ static int op_trail(const mvp_demo_t *demo, const mvp_trail_t *t)
     }
     op_runs[op_count].n = n;
     op_runs[op_count].f = f;
+    op_runs[op_count].wc = dn_wclass(demo, t);
     op_count++;
     return 1;
 }
@@ -1165,9 +1212,11 @@ static void op_write(int demos)
         gi.cprintf(NULL, PRINT_HIGH, "nav_routes: cannot write %s\n", path);
         return;
     }
-    fprintf(f, "// %s: the players' openings from %d demos, a tenth of a second a frame from LIGHTS - frames, then x y z yaw pitch flags (1 ground, 2 crouched) each\n", level.mapname, demos);
+    fprintf(f, "// %s: the players' openings from %d demos, a tenth of a second a frame from LIGHTS - w and the weapon class (1 sniper, 2 M4/MP5, 3 M3/HC, 4 pistols/knife), frames, then x y z yaw pitch flags (1 ground, 2 crouched) each\n", level.mapname, demos);
+    int per[WC_COUNT] = { 0 };
     for (int i = 0; i < op_count; i++) {
-        fprintf(f, "%d", op_runs[i].n);
+        per[op_runs[i].wc]++;
+        fprintf(f, "w%d %d", op_runs[i].wc, op_runs[i].n);
         for (int k = 0; k < op_runs[i].n; k++) {
             const op_frame_t *o = &op_runs[i].f[k];
             fprintf(f, " %d %d %d %d %d %d", o->o[0], o->o[1], o->o[2], o->yaw, o->pitch, o->flags);
@@ -1176,7 +1225,8 @@ static void op_write(int demos)
         free(op_runs[i].f);
     }
     fclose(f);
-    gi.cprintf(NULL, PRINT_HIGH, "nav_routes: %d openings played back 1:1, in %s\n", op_count, path);
+    gi.cprintf(NULL, PRINT_HIGH, "nav_routes: %d openings played back 1:1 (none %d sniper %d rifle %d close %d light %d), in %s\n",
+        op_count, per[0], per[1], per[2], per[3], per[4], path);
     op_count = 0;
 }
 
@@ -1196,6 +1246,7 @@ static void op_write(int demos)
 
 typedef struct {
     int         key;            // the cell, -1 free
+    int         wc;             // and the weapon class: each its own draw
     int         seen;           // pieces that started in it
     int         count;
     op_frame_t  *f[FL_PER_CELL];
@@ -1209,14 +1260,15 @@ static int fl_key(const vec3_t o)
     return (x << 20) | (y << 10) | z;
 }
 
-static fl_cell_t *fl_cell(int key)
+static fl_cell_t *fl_cell(int key, int wc)
 {
-    unsigned h = ((unsigned)key * 2654435761u) & (FL_HASH - 1);
+    unsigned h = ((unsigned)key * 2654435761u + (unsigned)wc * 40503u) & (FL_HASH - 1);
     for (int i = 0; i < FL_HASH; i++, h = (h + 1) & (FL_HASH - 1)) {
-        if (fl_cells[h].key == key)
+        if (fl_cells[h].key == key && fl_cells[h].wc == wc)
             return &fl_cells[h];
         if (fl_cells[h].key == -1) {
             fl_cells[h].key = key;
+            fl_cells[h].wc = wc;
             return &fl_cells[h];
         }
     }
@@ -1225,6 +1277,7 @@ static fl_cell_t *fl_cell(int key)
 
 static void fl_trail(const mvp_demo_t *demo, const mvp_trail_t *t)
 {
+    int wc = dn_wclass(demo, t);
     for (int s0 = MVP_ACTION_FRAMES + 20; s0 + FL_FRAMES < t->count; s0 += FL_EVERY) {
         qboolean ok = true;
         for (int i = s0 - 10; i < s0 + FL_FRAMES && ok; i++)
@@ -1259,7 +1312,7 @@ static void fl_trail(const mvp_demo_t *demo, const mvp_trail_t *t)
             continue;       // (a piece may start in the air: a hop chain goes on through it)
 
         vec3_t o = { f[0].o[0], f[0].o[1], f[0].o[2] };
-        fl_cell_t *c = fl_cell(fl_key(o));
+        fl_cell_t *c = fl_cell(fl_key(o), wc);
         if (!c)
             continue;
         c->seen++;
@@ -1276,7 +1329,7 @@ static void fl_write(void)
 {
     char path[MAX_OSPATH * 2];
     cvar_t *botdir = gi.cvar("botdir", "bots", 0);
-    int n = 0, cells = 0;
+    int n = 0, cells = 0, per[WC_COUNT] = { 0 };
 
     Q_snprintf(path, sizeof(path), "./%s/%s/nav/%s.flows", dn_gamedir(), botdir->string, level.mapname);
     FILE *f = fopen(path, "wb");
@@ -1287,14 +1340,17 @@ static void fl_write(void)
     for (int i = 0; i < FL_HASH; i++)
         if (fl_cells[i].key != -1)
             n += fl_cells[i].count;
-    int head[3] = { 0x31574c46, n, FL_FRAMES };     // "FLW1"
+    int head[3] = { 0x32574c46, n, FL_FRAMES };     // "FLW2": FLW1 with a weapon class byte before each piece
     fwrite(head, sizeof(head), 1, f);
     for (int i = 0; i < FL_HASH; i++) {
         fl_cell_t *c = &fl_cells[i];
         if (c->key == -1)
             continue;
         cells++;
+        per[c->wc] += c->count;
         for (int k = 0; k < c->count; k++) {
+            byte wc = c->wc;
+            fwrite(&wc, 1, 1, f);
             for (int j = 0; j < FL_FRAMES; j++) {
                 const op_frame_t *o = &c->f[k][j];
                 short v[5] = { o->o[0], o->o[1], o->o[2], o->yaw, o->pitch };
@@ -1307,7 +1363,8 @@ static void fl_write(void)
     fclose(f);
     free(fl_cells);
     fl_cells = NULL;
-    gi.cprintf(NULL, PRINT_HIGH, "nav_routes: %d pieces of the players' movement in %d places, in %s\n", n, cells, path);
+    gi.cprintf(NULL, PRINT_HIGH, "nav_routes: %d pieces of the players' movement in %d places and weapons (none %d sniper %d rifle %d close %d light %d), in %s\n",
+        n, cells, per[0], per[1], per[2], per[3], per[4], path);
 }
 
 /*

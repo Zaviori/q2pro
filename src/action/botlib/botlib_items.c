@@ -255,3 +255,22 @@ void BOTLIB_SmartWeaponSelection(edict_t *self)
 	//ACEAI_Cmd_Choose_Item_Num(self, BAND_NUM); // Bandolier
 	//ACEAI_Cmd_Choose_Item_Num(self, KEV_NUM);
 }
+// After any loadout choice: the skilled carry what the good players carry -
+// over skill 7 an M4, an MP5 or a sniper rifle, over 5 always the vest
+void BOTLIB_SkillLoadout(edict_t *self)
+{
+	float skill = BOTLIB_SkillLevel(self);
+	if (skill > 7) {
+		int w = self->client->pers.chosenWeapon ? self->client->pers.chosenWeapon->typeNum : 0;
+		if (w != M4_NUM && w != MP5_NUM && w != SNIPER_NUM) {
+			int good[3], n = 0;
+			if (WPF_ALLOWED(M4_NUM)) good[n++] = M4_NUM;
+			if (WPF_ALLOWED(MP5_NUM)) good[n++] = MP5_NUM;
+			if (WPF_ALLOWED(SNIPER_NUM)) good[n++] = SNIPER_NUM;
+			if (n)
+				ACEAI_Cmd_Choose_Weapon_Num(self, good[rand() % n]);
+		}
+	}
+	if (skill > 5 && ITF_ALLOWED(KEV_NUM))
+		ACEAI_Cmd_Choose_Item_Num(self, KEV_NUM);
+}
