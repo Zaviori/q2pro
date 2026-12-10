@@ -897,6 +897,36 @@ void BOTLIB_BotInputToUserCommand(edict_t* ent, bot_input_t* bi, usercmd_t* ucmd
 		BOTLIB_CrouchField(ent, ucmd);          // and crouched where they crouch
 	}
 
+	// a hand on the mouse in a fight: never dead still on him - small
+	// corrections over and under every frame ("bot_aimjitter", degrees, the
+	// spread of a frame's kick; the bot library's aim pulls it back). Bots
+	// held 85-96% of their fight frames under 3 degrees, players 61%
+	if (ent->bot.see_enemies) {
+		float sd = gi.cvar("bot_aimjitter", "1", 0)->value;
+		if (sd > 0) {
+			float u1 = max(random(), 1e-6f), u2 = random();
+			float r = sqrtf(-2 * logf(u1));
+			float ky = sd * r * cosf(2 * M_PI * u2), kp = sd * 0.5f * r * sinf(2 * M_PI * u2);
+			vec3_t a0 = { 0, bi->viewangles[YAW], 0 }, a1 = { 0, bi->viewangles[YAW] + ky, 0 }, f0, r0, f1, r1, wish;
+			AngleVectors(a0, f0, r0, NULL);
+			AngleVectors(a1, f1, r1, NULL);
+			for (int i = 0; i < 3; i++)
+				wish[i] = f0[i] * ucmd->forwardmove + r0[i] * ucmd->sidemove;
+			float fm = DotProduct(wish, f1), sm = DotProduct(wish, r1);
+			float big = max(fabsf(fm), fabsf(sm));
+			if (big > SPEED_RUN) {
+				fm *= SPEED_RUN / big;
+				sm *= SPEED_RUN / big;
+			}
+			ucmd->forwardmove = fm;
+			ucmd->sidemove = sm;
+			bi->viewangles[YAW] = anglemod(bi->viewangles[YAW] + ky);
+			bi->viewangles[PITCH] += kp;
+			ucmd->angles[YAW] = ANGLE2SHORT(bi->viewangles[YAW]);
+			ucmd->angles[PITCH] = ANGLE2SHORT(bi->viewangles[PITCH]);
+		}
+	}
+
 	// the view as a hand on a mouse turns it: the bot library snaps it
 	// round in one frame, players seldom turn more than 30 degrees in a
 	// tenth of a second (0.1% of their frames turn 90 or more)

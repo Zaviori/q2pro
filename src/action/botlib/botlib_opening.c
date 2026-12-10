@@ -1402,11 +1402,18 @@ static void op_track(edict_t *self, const op_run_t *r, int t, int k, const vec3_
 	qboolean always = bot_track->value >= 2;
 	qboolean fix_xy = always || off_xy > TRACK_OFF_XY || jump;
 	qboolean fix_z = he_air && (always || (jump && fabsf(off_z) > TRACK_OFF_Z) || (self->groundentity && pk[2] > self->s.origin[2] + 10));
-	if (!fix_xy && !fix_z)
+	// he is down, the bot still up from his jump: down to where he landed
+	qboolean land = !he_air && !self->groundentity && (always || jump || off_z < -TRACK_OFF_Z);
+	if (!fix_xy && !fix_z && !land)
 		return;
+	if (land) {
+		float vz = (pk[2] - self->s.origin[2]) * 10 + g * 0.05f;
+		if (vz < self->velocity[2])
+			self->velocity[2] = vz;
+	}
 	if (fix_xy) {
 		// his velocity, and of the way back to him "bot_track_gain"/10 a frame
-		float gain = gi.cvar("bot_track_gain", "10", 0)->value;
+		float gain = gi.cvar("bot_track_gain", "5", 0)->value;
 		vec3_t v = { (pk[0] - pt[0]) * 10 + (pt[0] - self->s.origin[0]) * gain, (pk[1] - pt[1]) * 10 + (pt[1] - self->s.origin[1]) * gain, 0 };
 		float l = VectorLength(v);
 		if (l > 1000)
@@ -1417,7 +1424,9 @@ static void op_track(edict_t *self, const op_run_t *r, int t, int k, const vec3_
 	if (fix_z) {
 		// to his height a frame on, under gravity: dz = v T - g T^2 / 2
 		float vz = (pk[2] - self->s.origin[2]) * 10 + g * 0.05f;
-		if (self->groundentity && vz > 0 && vz < 200)
+		if (self->groundentity && vz < 150)
+			vz = self->velocity[2];     // a lip or a step, not a jump: the ground move has it
+		else if (self->groundentity && vz < 200)
 			vz = 200;       // off the ground: the movement holds a body under 180 up to it
 		if (vz > 800)
 			vz = 800;
