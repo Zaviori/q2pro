@@ -468,7 +468,23 @@ static void mv_flight(edict_t *ent, const vec3_t landing, vec3_t wish)
 
 // the arc from where it stands over the higher end by clear onto to:
 // velocity set, if a hull trace along it is clear
+static qboolean mv_arc_to(edict_t *ent, const vec3_t to, float clear);
+
+// a little past the landing and over it first: the game's physics runs an
+// arc a few units under the exact one, and an arc aimed at the edge itself
+// came down on its face, short (as seen 10 Dec 2026)
+#define ARC_PAST    20
+#define ARC_OVER    10
 static qboolean mv_arc(edict_t *ent, const vec3_t to, float clear)
+{
+	vec3_t d = { to[0] - ent->s.origin[0], to[1] - ent->s.origin[1], 0 }, past;
+	VectorNormalize(d);
+	VectorMA(to, ARC_PAST, d, past);
+	past[2] = to[2] + ARC_OVER;
+	return mv_arc_to(ent, past, clear) || mv_arc_to(ent, to, clear);
+}
+
+static qboolean mv_arc_to(edict_t *ent, const vec3_t to, float clear)
 {
 	float g = sv_gravity ? sv_gravity->value : 800;
 	vec3_t from, d;
@@ -584,8 +600,14 @@ static qboolean mv_jump(edict_t *ent, int me, const bot_move_t *m, bot_input_t *
 		// in the air: strafe toward the landing, gaining speed
 		if (mv_bot[me].phase == MV_APPROACH || mv_bot[me].phase == MV_BACKUP_RUN)
 			mv_bot[me].phase = MV_FLIGHT;       // went off the edge: make what we can of it
-		mv_flight(ent, m->b, wish);
 		mv_view(bi, ucmd, RAD2DEG(atan2f(ent->velocity[1], ent->velocity[0])), 0);
+		if (mv_bot[me].launched) {
+			// a launched arc lands where it was aimed: no strafing on it
+			// (the keys pushed it past the roof it was put on)
+			ucmd->forwardmove = ucmd->sidemove = 0;
+			return true;
+		}
+		mv_flight(ent, m->b, wish);
 		mv_keys(bi->viewangles[YAW], wish, ucmd);
 		return true;
 	}
@@ -599,6 +621,16 @@ static qboolean mv_jump(edict_t *ent, int me, const bot_move_t *m, bot_input_t *
 		}
 	}
 	if (mv_bot[me].phase == MV_FLIGHT) {
+		if (mv_bot[me].launched) {
+			// down from a launch: a player lands and stops on the roof;
+			// at the launch's speed the bots ran on off the far side
+			float sp = sqrtf(ent->velocity[0] * ent->velocity[0] + ent->velocity[1] * ent->velocity[1]);
+			float cap = gi.cvar("bot_dj_landspeed", "160", 0)->value;
+			if (cap > 0 && sp > cap) {
+				ent->velocity[0] *= cap / sp;
+				ent->velocity[1] *= cap / sp;
+			}
+		}
 		mv_end(me);         // down again: done, made or not
 		return false;
 	}

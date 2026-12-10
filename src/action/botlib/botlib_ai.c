@@ -481,7 +481,7 @@ static void BOTLIB_Hop(edict_t *ent, bot_input_t *bi, usercmd_t *ucmd, qboolean 
 			hop_state[self].fight_start = level.framenum;
 			hop_state[self].crouch = false;
 			int tn = ent->client->weapon ? ent->client->weapon->typeNum : 0;
-			if (ent->enemy && tn != HC_NUM && tn != M3_NUM && tn != KNIFE_NUM && random() < bot_crouchshoot->value) {
+			if (ent->enemy && tn != HC_NUM && tn != M3_NUM && tn != KNIFE_NUM && tn != SNIPER_NUM && random() < bot_crouchshoot->value) {
 				ent->s.origin[2] -= 14;
 				hop_state[self].crouch = ACEAI_CheckShot(ent);
 				ent->s.origin[2] += 14;
@@ -602,7 +602,9 @@ void BOTLIB_BotInputToUserCommand(edict_t* ent, bot_input_t* bi, usercmd_t* ucmd
 				if (level.framenum - seen_at[me] > HZ)
 					sighted_at[me] = level.framenum;
 				seen_at[me] = level.framenum;
-				float ms = react * (550 - 40 * BOTLIB_SkillLevel(ent));
+				// (and quicker again over 7: 90 ms at 10 - at 150 the best bots read as slow)
+				float sk = BOTLIB_SkillLevel(ent);
+				float ms = react * (550 - 40 * sk - 20 * max(sk - 7, 0));
 				if ((level.framenum - sighted_at[me]) * 1000.0f / HZ < ms) {
 					bi->actionflags &= ~ACTION_ATTACK;
 					reacting = true;
@@ -953,7 +955,8 @@ void BOTLIB_BotInputToUserCommand(edict_t* ent, bot_input_t* bi, usercmd_t* ucmd
 	if (ent->bot.see_enemies) {
 		// (not by skill: a wider drift won the low skill bots more rounds,
 		// 36-18 - it swept the aim over him)
-		float sd = gi.cvar("bot_aimjitter", "1", 0)->value;
+		// - only steadier over skill 7: 0.4 of it at 10 (the best bots missed)
+		float sd = gi.cvar("bot_aimjitter", "1", 0)->value * (1 - 0.2f * max(BOTLIB_SkillLevel(ent) - 7, 0));
 		if (sd > 0) {
 			// a slow drift, not new noise each frame: the aim pulled each
 			// frame's kick back the next, and the view shook (turning back
@@ -1022,7 +1025,9 @@ void BOTLIB_BotInputToUserCommand(edict_t* ent, bot_input_t* bi, usercmd_t* ucmd
 					// 50 at the most - the bots snapped round 4-20 times as
 					// often as players (45+ degrees in 5-10% of frames, players
 					// 1.4%), which read as jerky
-					float lim = 25 + (ad - 25) * 0.3f, cap = 30 + 3 * BOTLIB_SkillLevel(ent);   // by skill: 30 at 0, 51 at 7, 60 at 10
+					// (over skill 7 quicker: 0.7 taken and 90 at 10)
+					float sk = BOTLIB_SkillLevel(ent), over = max(sk - 7, 0);
+					float lim = 25 + (ad - 25) * (0.3f + 0.13f * over), cap = 30 + 3 * sk + 10 * over;   // by skill: 30 at 0, 51 at 7, 90 at 10
 					if (lim > cap)
 						lim = cap;
 					turn = d > 0 ? lim : -lim;
@@ -1032,7 +1037,7 @@ void BOTLIB_BotInputToUserCommand(edict_t* ent, bot_input_t* bi, usercmd_t* ucmd
 				// at most. The bot library's aim went from still to its full
 				// speed at once - fights jerked (the turn rate changing 20+
 				// degrees a frame in 12% of fight frames, players 7.5%)
-				float acc = gi.cvar("bot_turnaccel", "18", 0)->value * (0.5f + 0.07f * BOTLIB_SkillLevel(ent));     // by skill: x0.5 at 0, about x1 at 7, x1.2 at 10
+				float acc = gi.cvar("bot_turnaccel", "18", 0)->value * (0.5f + 0.07f * BOTLIB_SkillLevel(ent) + 0.1f * max(BOTLIB_SkillLevel(ent) - 7, 0));     // by skill: x0.5 at 0, about x1 at 7, x1.5 at 10
 				if (acc > 0) {
 					float lo = last_turn[me] - acc, hi = last_turn[me] + acc;
 					turn = turn < lo ? lo : turn > hi ? hi : turn;

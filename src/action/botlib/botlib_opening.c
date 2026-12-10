@@ -512,6 +512,29 @@ static int fg_choose(edict_t *self, float yaw, float *side)
 }
 
 // In a fight, with botlib aiming: the feet a player's. false: no piece fits
+// floor ahead to rush on: a straight run at him went off the roofs - the
+// bots plummeted (the falls of 10 Dec 2026 were rushes). Ground under the
+// way 40 and 96 units on, no more than a step-down below
+static qboolean fg_rush_floor(edict_t *self, const vec3_t dir)
+{
+	if (!self->groundentity)
+		return true;        // (in the air the rush only steers)
+	static const float ahead[] = { 40, 96 };
+	for (int k = 0; k < 2; k++) {
+		vec3_t a, b;
+		VectorMA(self->s.origin, ahead[k], dir, a);
+		trace_t tr = gi.trace(self->s.origin, self->mins, self->maxs, a, self, MASK_PLAYERSOLID);
+		if (tr.fraction < 1)
+			return true;    // a wall first: nothing to fall off
+		VectorCopy(a, b);
+		b[2] -= 72;
+		tr = gi.trace(a, self->mins, self->maxs, b, self, MASK_PLAYERSOLID);
+		if (tr.startsolid || tr.fraction >= 1)
+			return false;
+	}
+	return true;
+}
+
 qboolean BOTLIB_FightRun(edict_t *self, bot_input_t *bi, usercmd_t *ucmd)
 {
 	static cvar_t *bot_fightmoves;
@@ -532,7 +555,7 @@ qboolean BOTLIB_FightRun(edict_t *self, bot_input_t *bi, usercmd_t *ucmd)
 		float reach = tn == HC_NUM ? 220 : tn == M3_NUM ? 420 : 260;
 		vec3_t to = { self->enemy->s.origin[0] - self->s.origin[0], self->enemy->s.origin[1] - self->s.origin[1], 0 };
 		float d = VectorNormalize(to);
-		if (d > reach) {
+		if (d > reach && fg_rush_floor(self, to)) {
 			fg_bot[me].piece = -1;
 			fg_bot[me].crouched = false;
 			fg_bot[me].fight_at = level.framenum;
@@ -578,12 +601,12 @@ qboolean BOTLIB_FightRun(edict_t *self, bot_input_t *bi, usercmd_t *ucmd)
 	// for a duel, or not ("bot_fightcrouch": the chance; players are
 	// crouched a quarter of the time round their shots)
 	if (level.framenum - fg_bot[me].fight_at > 2 * HZ)
-		fg_bot[me].crouched = !close_gun && random() < gi.cvar("bot_fightcrouch", "0.4", 0)->value;
+		fg_bot[me].crouched = !close_gun && tn != SNIPER_NUM && random() < gi.cvar("bot_fightcrouch", "0.4", 0)->value;
 	fg_bot[me].fight_at = level.framenum;
 	ucmd->upmove = 0;
 	if (self->groundentity && (pc->flags[t] & OPF_GROUND) && !(pc->flags[k] & OPF_GROUND) && pc->v[t][2] > 50 && !fg_bot[me].crouched)
 		ucmd->upmove = SPEED_RUN;       // he jumped
-	else if ((pc->flags[k] & OPF_CROUCH) || fg_bot[me].crouched)
+	else if (((pc->flags[k] & OPF_CROUCH) && tn != SNIPER_NUM) || fg_bot[me].crouched)     // (a sniper upright: scoped, no need)
 		ucmd->upmove = -SPEED_RUN;
 	vec3_t angles = { 0, yaw, 0 }, forward, right;
 	AngleVectors(angles, forward, right, NULL);
@@ -1862,13 +1885,49 @@ static void op_track(edict_t *self, const op_run_t *r, int t, int k, const vec3_
 			float T = vz0 / g + sqrtf(2 * max(down, 0.0f) / g);
 			if (T < 0.1f)
 				T = 0.1f;
-			vec3_t lv = { (pl[0] - self->s.origin[0]) / T, (pl[1] - self->s.origin[1]) / T, vz0 };
-			float hl = sqrtf(lv[0] * lv[0] + lv[1] * lv[1]);
-			if (hl > 1000) {
-				lv[0] *= 1000 / hl;
-				lv[1] *= 1000 / hl;
+			(void)T;
+			float vz = Q_clipf(vz0, 150, 420);     // a jump's 270, a little more for his harder ones
+			// the flight that vz gives, onto a little over his landing (the
+			// physics runs a few units under an exact arc): if it does not
+			// get up there, or hits anything on the way, or there is no
+			// floor where he landed (shifted to the bot), no launch - the
+			// bots went off roofs on short, clipped arcs (10 Dec 2026)
+			float top = self->s.origin[2] + vz * vz / (2 * g), land_z = pl[2] + 6;
+			qboolean ok = top >= land_z;
+			float T2 = ok ? vz / g + sqrtf(2 * (top - land_z) / g) : 0;
+			vec3_t lv = { 0, 0, vz };
+			float hl = 0;
+			if (ok) {
+				lv[0] = (pl[0] - self->s.origin[0]) / T2;
+				lv[1] = (pl[1] - self->s.origin[1]) / T2;
+				hl = sqrtf(lv[0] * lv[0] + lv[1] * lv[1]);
+				ok = hl <= 1000;
 			}
-			lv[2] = Q_clipf(lv[2], 150, 420);     // a jump's 270, a little more for his harder ones
+			if (ok) {
+				vec3_t prev, pos;
+				VectorCopy(self->s.origin, prev);
+				for (int j = 1; j <= 10 && ok; j++) {
+					float tt = T2 * j / 10;
+					pos[0] = self->s.origin[0] + lv[0] * tt;
+					pos[1] = self->s.origin[1] + lv[1] * tt;
+					pos[2] = self->s.origin[2] + vz * tt - 0.5f * g * tt * tt + (j == 10 ? 2 : 0);
+					trace_t tr = gi.trace(prev, self->mins, self->maxs, pos, self, MASK_PLAYERSOLID);
+					if (tr.startsolid || tr.fraction < 1)
+						ok = false;
+					VectorCopy(pos, prev);
+				}
+				if (ok) {
+					vec3_t below = { pos[0], pos[1], pos[2] - 32 };
+					trace_t tr = gi.trace(pos, self->mins, self->maxs, below, self, MASK_PLAYERSOLID);
+					ok = !tr.startsolid && tr.fraction < 1 && tr.plane.normal[2] >= 0.7f;
+				}
+			}
+			if (!ok) {
+				if (getenv("DN_OP"))    // OP temporary
+					gi.dprintf("NOLAUNCH %d c%d\n", (int)level.framenum, (int)(self - g_edicts));
+				op_let_go(self, (int)(self - g_edicts), "nolaunch");
+				return;
+			}
 			VectorCopy(lv, self->velocity);
 			self->groundentity = NULL;
 			if (getenv("DN_OP"))    // OP temporary
@@ -2052,6 +2111,12 @@ void BOTLIB_OpeningRun(edict_t *self, bot_input_t *bi, usercmd_t *ucmd)
 	// the tracking first: the keys then go from the velocity it set (worked
 	// out from the one before, they pushed on past it and the bot shook)
 	op_track(self, r, t, k, pt, pk);
+	if (op_bot[me].run < 0) {
+		// let go of it there (a jump of his it cannot make): no keys of his,
+		// least of all his jump
+		ucmd->forwardmove = ucmd->sidemove = ucmd->upmove = 0;
+		return;
+	}
 	VectorSet(v, self->velocity[0], self->velocity[1], 0);
 	float want = VectorLength(vd);
 
