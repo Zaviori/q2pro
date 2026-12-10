@@ -397,6 +397,14 @@ static qboolean fg_room(edict_t *self, const fg_piece_t *pc, int t, float yaw, f
 			if (t3.fraction == 1)
 				return false;   // he had floor there, the bot would not
 			VectorCopy(t3.endpos, to);
+		} else if (gi.cvar("bot_fightledge", "0", 0)->value > 0) {
+			// in the air in his piece: a hop - with floor under it, not off a
+			// walkway's edge (fights took the bots down off the upper floor:
+			// upstairs 15% of fight time, players 37% of all)
+			VectorSet(down, to[0], to[1], to[2] - 96);
+			trace_t t3 = gi.trace(to, self->mins, self->maxs, down, self, MASK_PLAYERSOLID);
+			if (t3.fraction == 1)
+				return false;
 		}
 		VectorCopy(to, at);
 	}
