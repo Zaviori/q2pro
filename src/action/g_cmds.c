@@ -1307,6 +1307,21 @@ static void Cmd_BotSkillChat(edict_t *ent, const char *arg)
 	gi.bprintf(PRINT_HIGH, "%s set the bot skill to %g\n", ent->client->pers.netname, v);
 }
 
+/*
+ * "!resetmap" in chat starts the map again from the beginning: the
+ * scores, the rounds and the bots with it. Anyone may (a test server's),
+ * once in 10 s.
+ */
+static void Cmd_ResetMapChat(edict_t *ent)
+{
+	static int last;
+	if (last && level.framenum >= last && level.framenum - last < 10 * HZ)
+		return;
+	last = level.framenum;
+	gi.bprintf(PRINT_HIGH, "%s restarted the map\n", ent->client->pers.netname);
+	gi.AddCommandString(va("map %s\n", level.mapname));
+}
+
 void Cmd_Say_f (edict_t * ent, qboolean team, qboolean arg0, qboolean partner_msg)
 {
 	int j, offset_of_text;
@@ -1488,6 +1503,8 @@ void Cmd_Say_f (edict_t * ent, qboolean team, qboolean arg0, qboolean partner_ms
 	show_info = ! strncmp( text + offset_of_text, "!actionversion", 14 );
 	if (!Q_strncasecmp(text + offset_of_text, "!botskill", 9))
 		Cmd_BotSkillChat(ent, text + offset_of_text + 9);
+	if (!Q_strncasecmp(text + offset_of_text, "!resetmap", 9))
+		Cmd_ResetMapChat(ent);
 
 	//if( IS_ALIVE(ent) )  // Disabled so we parse dead chat too.
 	{

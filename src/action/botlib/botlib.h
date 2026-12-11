@@ -432,11 +432,24 @@ typedef struct {
 	float   speed;          // jump: the run-up it needs
 	float   yaw;            // ladder: the way they faced
 	float   z2;             // ladder: the highest they held on
+	vec3_t  kick;           // jump: where the players' second press found ground, on average
+	float   kick_frac;      // ...the share of them that pressed again in the air (0: no kick point)
 } bot_move_t;
+qboolean BOTLIB_MovePlanStep(edict_t *ent, usercmd_t *ucmd);
 void BOTLIB_MovesClear(void);
 void BOTLIB_MovesAdd(const bot_move_t *m);
 void BOTLIB_MovesSave(void);
+int BOTLIB_MoveClimbNear(const vec3_t at, float r, int mincount, vec3_t land, float hard, float cap);
 qboolean BOTLIB_OpeningActive(edict_t *self);
+void BOTLIB_NoteHardJump(edict_t *self);
+void BOTLIB_ViewWatch(edict_t *self, bot_input_t *bi, usercmd_t *ucmd);
+qboolean BOTLIB_RoofHold(edict_t *self);
+void BOTLIB_BurstTick(edict_t *self, bot_input_t *bi, usercmd_t *ucmd);
+qboolean BOTLIB_CoverActive(edict_t *self);
+qboolean BOTLIB_OpenFireHold(edict_t *self);
+float BOTLIB_CornerAimDist(edict_t *self);    // PSHOT temporary
+void BOTLIB_BlindFireGate(edict_t *self, usercmd_t *ucmd);
+void BOTLIB_FallNote(edict_t *self, int damage);    // FALL temporary
 void BOTLIB_OpeningRun(edict_t *self, bot_input_t *bi, usercmd_t *ucmd);
 qboolean BOTLIB_OpeningPulse(edict_t *self);
 qboolean BOTLIB_FleeFrom(edict_t *self, vec3_t from);
@@ -456,11 +469,23 @@ void BOTLIB_SkillSpread(const float *diff, size_t stride, int n, char *out, size
 float BOTLIB_PathSkillCap(edict_t *self);
 float BOTLIB_SkillLevel(edict_t *self);
 void BOTLIB_PlaceTick(edict_t *self);
+void BOTLIB_ViewProbe(edict_t *self);    // VIEW temporary
+void BOTLIB_ViewOffWall(edict_t *self, bot_input_t *bi, usercmd_t *ucmd);
 qboolean BOTLIB_MoveIsJump(edict_t *ent);
 void BOTLIB_LookField(edict_t *self, bot_input_t *bi, usercmd_t *ucmd);
+void BOTLIB_ThreatUpdate(void);
+void BOTLIB_KnowSeen(edict_t *self, edict_t *e);
+void BOTLIB_KnowHurt(edict_t *self, edict_t *attacker);
+void BOTLIB_KnowUpdate(edict_t *self);
+qboolean BOTLIB_HeardNow(edict_t *self);
+qboolean BOTLIB_RealKeys(edict_t *self);       // botlib_opening.c: the enemy's ways in from his spawns
 void BOTLIB_CrouchField(edict_t *self, usercmd_t *ucmd);
 float BOTLIB_BestPush(const vec3_t v, const vec3_t vd, qboolean ground, vec3_t wish);
 qboolean BOTLIB_MoveBusy(edict_t *ent);
+qboolean BOTLIB_MoveYield(edict_t *ent);
+qboolean BOTLIB_FallGuard(edict_t *ent, usercmd_t *ucmd, qboolean jumping);
+void BOTLIB_CornerFire(edict_t *self);
+void BOTLIB_NoteHit(edict_t *bot, edict_t *victim, int take);
 qboolean BOTLIB_MoveActive(edict_t *ent);
 qboolean BOTLIB_MoveRun(edict_t *ent, bot_input_t *bi, usercmd_t *ucmd);
 

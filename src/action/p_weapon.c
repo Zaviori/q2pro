@@ -2214,6 +2214,34 @@ void PlayWeaponSound(edict_t* ent)
 //======================================================================
 // mk23 derived from tutorial by GreyBear
 
+// PSHOT temporary: where a bot's pistol shot goes
+static void pshot_probe(edict_t *ent, const vec3_t start, const vec3_t forward, int spread)
+{
+	if (!ent->is_bot || !getenv("DN_POS"))
+		return;
+	vec3_t end;
+	VectorMA(start, 4096, forward, end);
+	trace_t tr = gi.trace((float *)start, NULL, NULL, end, ent, MASK_SHOT);
+	const char *what = tr.ent && tr.ent->client ? "man" : tr.plane.normal[2] > 0.7f ? "ground" : tr.plane.normal[2] < -0.7f ? "ceiling" : "wall";
+	float perr = 0, yerr = 0, edist = 0, ez = 0;
+	edict_t *e = ent->enemy;
+	if (e && e->inuse && e->client) {
+		vec3_t eye = { ent->s.origin[0], ent->s.origin[1], ent->s.origin[2] + ent->viewheight }, d, ang;
+		vec3_t chest = { e->s.origin[0], e->s.origin[1], e->s.origin[2] + 4 };
+		VectorSubtract(chest, eye, d);
+		edist = VectorLength(d);
+		vectoangles(d, ang);
+		float ap = ang[PITCH] > 180 ? ang[PITCH] - 360 : ang[PITCH];
+		float vp = ent->client->v_angle[PITCH] > 180 ? ent->client->v_angle[PITCH] - 360 : ent->client->v_angle[PITCH];
+		perr = vp - ap;     // + : aimed lower than his chest
+		yerr = anglemod(ent->client->v_angle[YAW] - ang[YAW] + 180) - 180;
+		ez = e->s.origin[2] - ent->s.origin[2];
+	}
+	gi.dprintf("PSHOT %d c%d hit %s dist %.0f see %d pitch %.1f perr %.1f yerr %.1f edist %.0f ez %.0f gnd %d ducked %d spread %d w %d aimd %.0f\n", (int)level.framenum, (int)(ent - g_edicts), what,
+		tr.fraction * 4096, ent->bot.see_enemies, ent->client->v_angle[PITCH] > 180 ? ent->client->v_angle[PITCH] - 360 : ent->client->v_angle[PITCH], perr, yerr, edist, ez,
+		ent->groundentity != NULL, (ent->client->ps.pmove.pm_flags & PMF_DUCKED) != 0, spread, ent->client->weapon ? ent->client->weapon->typeNum : 0, BOTLIB_CornerAimDist(ent));
+}
+
 void Pistol_Fire(edict_t* ent)
 {
 	int i;
@@ -2288,6 +2316,7 @@ void Pistol_Fire(edict_t* ent)
 		ent->client->weaponstate = WEAPON_END_MAG;
 	}
 
+	pshot_probe(ent, start, forward, spread);   // PSHOT temporary
 	fire_bullet(ent, start, forward, damage, kick, spread, spread, MOD_MK23);
 
 	Stats_AddShot(ent, MOD_MK23);
@@ -2392,6 +2421,7 @@ void MP5_Fire(edict_t* ent)
 	VectorSet(offset, 0, 8, ent->viewheight - height);
 	P_ProjectSource(ent->client, ent->s.origin, offset, forward, right, start);
 
+	pshot_probe(ent, start, forward, spread);   // PSHOT temporary
 	fire_bullet(ent, start, forward, damage, kick, spread, spread, MOD_MP5);
 	Stats_AddShot(ent, MOD_MP5);
 
@@ -2528,6 +2558,7 @@ void M4_Fire(edict_t* ent)
 	if (is_quad)
 		damage *= 1.5f;
 
+	pshot_probe(ent, start, forward, spread);   // PSHOT temporary
 	fire_bullet_sparks(ent, start, forward, damage, kick, spread, spread, MOD_M4);
 	Stats_AddShot(ent, MOD_M4);
 
@@ -2833,6 +2864,19 @@ void Sniper_Fire(edict_t* ent)
 	}
 
 	spread = AdjustSpread(ent, spread);
+	if (ent->is_bot && getenv("DN_POS")) {    // SNIPE temporary
+		float err = -1;
+		if (ent->enemy && ent->enemy->inuse) {
+			vec3_t f, to;
+			AngleVectors(ent->client->v_angle, f, NULL, NULL);
+			VectorSubtract(ent->enemy->s.origin, ent->s.origin, to);
+			to[2] -= ent->viewheight - 4;
+			float d = VectorNormalize(to);
+			err = RAD2DEG(acosf(Q_clipf(DotProduct(f, to), -1, 1)));
+			gi.dprintf("SNIPE %d c%d mode %d spread %d ducked %d speed %.0f err %.2f dist %.0f see %d\n", (int)level.framenum, (int)(ent - g_edicts), ent->client->resp.sniper_mode, spread,
+				(ent->client->ps.pmove.pm_flags & PMF_DUCKED) != 0, sqrtf(ent->velocity[0] * ent->velocity[0] + ent->velocity[1] * ent->velocity[1]), err, d, ent->bot.see_enemies);
+		}
+	}
 	if (ent->client->resp.sniper_mode == SNIPER_2X)
 		spread = 0;
 	else if (ent->client->resp.sniper_mode == SNIPER_4X)
@@ -2938,7 +2982,7 @@ void Dual_Fire(edict_t* ent)
 		if (ent->client->dual_rds > 1)
 		{
 
-			fire_bullet(ent, start, forward, damage, kick, spread, spread, MOD_DUAL);
+			pshot_probe(ent, start, forward, spread); fire_bullet(ent, start, forward, damage, kick, spread, spread, MOD_DUAL);
 			Stats_AddShot(ent, MOD_DUAL);
 
 			if (!sv_shelloff->value)
@@ -3040,7 +3084,7 @@ void Dual_Fire(edict_t* ent)
 
 
 	//If no reload, fire normally.
-	fire_bullet(ent, start, forward, damage, kick, spread, spread, MOD_DUAL);
+	pshot_probe(ent, start, forward, spread); fire_bullet(ent, start, forward, damage, kick, spread, spread, MOD_DUAL);
 	Stats_AddShot(ent, MOD_DUAL);
 
 

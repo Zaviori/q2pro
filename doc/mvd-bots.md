@@ -22,6 +22,15 @@ writes, under `bots/nav/`:
 | `<map>.flows` | 30-frame pieces of players' movement per 96-unit cell, chained between |
 | `<map>.fights` | the players' feet in a fight, played under the bot's own aim |
 
+A round is read from LIGHTS until it is decided: half a second after the
+last man of a team is down, or after "The round is over" (a round that
+ends on time). Until 11 Dec 2026 the reader ran on to the next LIGHTS,
+and a fifth of every player frame learned from was the 14 s after a
+round was decided - the survivors' walkabout with nobody to shoot them:
+59% of the players' damaging falls, and a third of the double jumps used
+(the moves made 1214 jumps, 352 double, out of 64 gangsta demos; 895 and
+233 now). Every file above has to be made again after a reader change.
+
 The **look field** (`BOTLIB_LookField`) is where players look from each
 place and way of moving; bots look there when nobody is in sight. Their
 crouching follows the players' crouching the same way (`bot_crouchfield`).
@@ -32,35 +41,74 @@ nothing.
 
 ## Physics
 
-Bots run player movement (`bot_groundphysics`, `bot_airphysics`): keys on
-the ground, gravity and air control in the air. The things still set by
-hand ("cheats") are the launches:
+`bot_realkeys` (1, since 11 Dec 2026): bots move by their keys alone, as
+a player's client does. Nothing sets or adds to a bot's velocity: no
+launch aimed at a landing, no second kick in the air, no air steering past
+what the keys give, no jump boosts, ladder speeds or braking. Before it,
+3.7% of bot frames had their velocity set by hand. With 0 the old way
+comes back, described below for reference.
 
-- **Launch:** velocity set as a jump leaves the ground, aimed at the
-  landing. Limits added 10 Dec 2026, after players were measured to leave
-  the ground under 300 up in 97% of their jumps and under 400 across in
-  96% (the bots: a third over 300, a quarter over 400):
-  - `bot_jump_vz` / `bot_launch_vz` (280): no single launch higher, unless
-    the recorded player's own was.
-  - A jump needing more is a **double jump in two**: off at 270, a second
-    kick 0.1 s later adding up to 270 more (the movement code adds a jump
-    to speed already rising, `PM_CheckJump`). The arc check
-    (`mv_arc_to`) flies exactly that. The second kick has no lip under it
-    yet; a player's does.
-  - `bot_launch_slack` (60): an opening launch goes at most this much
-    faster across than the bot or the recorded player was running; a late
-    bot lands short on the same floor rather than lunging.
-  - `bot_arc_xy` (400): a nav jump longer than this across takes the next,
-    higher clearance.
-- **In flight:** a launched arc is steered on to its landing
-  (`mv_steer`), and on coming down over it the speed is capped
-  (`bot_dj_landspeed` 160). Measured against players, the in-air speed
-  changes and landings already look like theirs.
+- Replays (openings, flows) press jump on the recorded player's takeoff
+  frames and keep it pulsing in the air through a hop chain, so a ledge
+  met while rising gives a real double jump. The keys steer toward the
+  recorded track in the air as well (about 30 u/s a frame, what the air
+  control gives).
+- Nav-graph jumps run up and jump on the line. A jump needing more speed
+  than running gives (the recorded run-up over 315 u/s) is hopped to, as
+  players do: from up to 400 behind, each hop strafed for speed, the last
+  timed to land on the takeoff and jump again as it lands. A backing-up
+  that stands still (a wall behind) runs from where it is. A takeoff up on
+  a box over the bot (24 and more above it, within 260) is planned as two
+  jumps: up onto the box toward the takeoff, still moving, then the move's
+  own off it; with no plan found it counts as failed, and three failures
+  and the bots take another way for the rest of the map.
+- Nav-graph jumps are planned (`bot_jumpplan`, 11 Dec 2026): near the
+  takeoff the bot steps the game's own player movement ahead from its
+  exact state - the run-up, the takeoff step, the jump let go and pressed
+  again so the step touching ground or a lip's top jumps again (the
+  double jump: 270 on the rise left; players touch rising at 64-162 u/s,
+  their second press 0-90 ms before, from a command log of one player's
+  double jumps) - over a few ways of steering (at the landing, coasting,
+  strafed for speed), and keeps the first that comes down on the landing
+  and stops there. Its commands are then the bot's, step for step: the
+  same movement makes the same jump. A push of over 6 units (a shot, a
+  player in the way) lets the plan go. A search is capped at 8000 steps
+  (2600 on average). Double jumps made rose from 55% to 70% (87% of the
+  planned ones), single jumps to 79%.
+- **Falls** (`bot_fallsafe` 1, 11 Dec 2026): players survive a damaging
+  fall (over 540 u/s down, 188 units of free fall) 0.032 times a minute
+  in live rounds, the bots did 0.29. Three guards: drop links over 180
+  down cost the path finder 8 times their length; a replayed piece with
+  such a fall in it is never chosen, and one walking the bot off such an
+  edge is let go (the falls were mostly at pieces' seams); and
+  `BOTLIB_FallGuard` steps the bot's keys a second ahead before a jump
+  (also at a hop chain's landing inside the frame) or at an edge, and a
+  damaging landing takes the jump away and brakes. It lets the drop be
+  where the players take one: nobody left alive on the other team, an
+  enemy below busy firing at someone else, or one the bot has hit for 40
+  and more in the last 5 s (`BOTLIB_NoteHit`: its own "You hit..." lines,
+  not his health) - finishing him is worth a hurt leg. Jump moves and
+  planned jumps are their own (the landing is known), and a drop the nav
+  path leads down is taken.
 - `bot_substeps` (8): each bot command runs as several pmove steps, like a
   client's 25 ms frames; at 10 Hz a bot jumped only 33 high.
+
+A/B, 12 x 420 s at skill 10 (one team with it, then the other): the
+real-keys team won 70 rounds to 49. Its nav jumps are made less often
+(63% against 78%, double jumps 40% against 82%): the old launch reached
+takeoffs from below and corrected every flight.
+
+The old way (`bot_realkeys 0`):
+
+- **Launch:** velocity set as a jump leaves the ground, aimed at the
+  landing, capped at `bot_jump_vz` / `bot_launch_vz` (280) up unless the
+  recorded player's own was higher; more is a double jump in two (off at
+  270, a second kick 0.1 s later), checked along its arc (`mv_arc_to`);
+  `bot_launch_slack` (60), `bot_arc_xy` (400).
+- **In flight:** a launched arc steered on to its landing (`mv_steer`),
+  the landing speed capped (`bot_dj_landspeed` 160).
 - A failed launch bars recorded pieces starting within 48 units of that
-  spot for 3 s; a bot once picked up and dropped two pieces every frame
-  for 110 s, frozen.
+  spot for 3 s.
 
 ## Skill
 
@@ -86,9 +134,18 @@ mostly M4/MP5, the sniper rifle 10% (`bot_sniper_top`).
 | `bot_spray` | 10 | fire cone by skill, 2 degrees at 10 |
 | `bot_firebody` | 20 | and at least the angle that lands on his body at his distance |
 | `bot_firehold` | 3 | that cone x3 while an M4 or MP5 is firing (a held trigger) |
-| `bot_keepfire2` | 0.5 | keep firing 0.5 s at where he went out of sight |
+| `bot_cornerfire_base`, `bot_cornerfire_step` | 0.1, 0.06 | corner fire: a man in the fight gone behind cover may peek back - the bot holds its aim on the edge he went behind (from his last sighting along his way, chest high, the last point its eye still has a clear line to: past the corner, not into it) 0.6-1.5 s, and with the chance (0.7 at skill 10) fires at it: rifles and pistols sprayed, shotgun within 600 and handcannon within 400 once, the sniper once a moment on, knives thrown (aimed up for the drop); out of ammo with knives on it, it pulls one and throws it. Took over `bot_keepfire2` (0.5 s at where he was, always) |
 | `bot_flick`, `bot_turnaccel` | 2, 18 | turn rate; over skill 7 up to x2 faster on to a man in sight |
 | `bot_aimhold`, `bot_aimjitter` | 2.5, 1 | a resting hand: small corrections not made, a little jitter |
+
+**Rifles fire crouched** (`bot_riflecrouch` 1): players fire an M4 or MP5
+crouched 72% of the time in live rounds, 6% standing still, 16% running.
+Over skill 5 a bot with one goes down whenever it is firing or has a man
+in sight, and holds the fire until it is down; it stays up only to shoot
+over a ledge (him seen from the standing eye, not the crouched one). A
+nav jump move under way on the ground is let go for the fight; in the air
+it holds fire. At skill 10: 86-90% crouched, from 54% (11 Dec 2026). The
+standing shots left are mostly the players' own, replayed in openings.
 
 One aim bug mattered most: `BOTLIB_Look` returned until the view was
 within 2 degrees of an old look target, so it never turned to the enemy

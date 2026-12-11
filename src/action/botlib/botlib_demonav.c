@@ -322,6 +322,10 @@ static void dn_classify(const mvp_sample_t *s, dn_stand_t *st)
 static struct {
     vec3_t      takeoff, takeoff_vel;   // the last ground sample, and how fast he went over it
     qboolean    takeoff_ok;             // taken on the ground, not mid-air
+    vec3_t      ao[3];                  // the last three samples in the air since the takeoff
+    int         an;
+    qboolean    kicked;                 // pressed again in the air: his upward speed rose
+    vec3_t      kick;                   // ...at about this sample (the touch is within 0.1 s)
     int         lad_n;                  // ladder samples since the last node
     float       lad_xy[2], lad_dir[2], lad_zmin, lad_zmax;
 } dn_mv;
@@ -333,11 +337,13 @@ typedef struct dn_cand_s {
     float       speed;                  // sum: the players' takeoff speeds
     float       dir[2];                 // ladder: the facing, summed
     float       z1, z2;                 // ladder: lowest and highest held on, summed
+    vec3_t      kick;                   // jump: the second presses' spots, summed
+    int         kn;                     // ...and how many
     struct dn_cand_s *next;
 } dn_cand_t;
 
 static dn_cand_t *dn_cand_head[DN_MOVE_HASH];
-static int dn_moves_double, dn_moves_jump, dn_moves_ladder, dn_moves_jump_rejected, dn_moves_ladder_rejected;
+static int dn_moves_double, dn_moves_jump, dn_moves_ladder, dn_moves_jump_rejected, dn_moves_ladder_rejected, dn_moves_trusted;
 
 static dn_cand_t *dn_cand(int kind, int from, int to)
 {
@@ -394,6 +400,10 @@ static qboolean dn_note_move(int from, int to, const vec3_t start, const vec3_t 
             VectorAdd(c->a, dn_mv.takeoff, c->a);
             VectorAdd(c->b, end, c->b);
             c->speed += sqrtf(dn_mv.takeoff_vel[0] * dn_mv.takeoff_vel[0] + dn_mv.takeoff_vel[1] * dn_mv.takeoff_vel[1]);
+            if (dn_mv.kicked) {
+                VectorAdd(c->kick, dn_mv.kick, c->kick);
+                c->kn++;
+            }
         }
     }
     return false;
@@ -515,7 +525,7 @@ static void dn_moves_finish(void)
     float cap = gi.cvar("nav_demos_jumpspeed", "300", 0)->value;   // a run; faster needs a hop chain lined up
 
     BOTLIB_MovesClear();
-    dn_moves_double = dn_moves_jump = dn_moves_ladder = dn_moves_jump_rejected = dn_moves_ladder_rejected = 0;
+    dn_moves_double = dn_moves_jump = dn_moves_ladder = dn_moves_jump_rejected = dn_moves_ladder_rejected = dn_moves_trusted = 0;
     for (int h = 0; h < DN_MOVE_HASH; h++) {
         for (dn_cand_t *c = dn_cand_head[h]; c; c = c->next) {
             if (c->count < DN_MOVE_VOTES)
@@ -539,11 +549,34 @@ static void dn_moves_finish(void)
                     continue;
                 qboolean twice;
                 m.speed = dn_jump_speed(m.a, m.b, cap, &twice);
+                // past the model - a double jump off a lip or crate edge it
+                // finds no ledge for, a hop chain faster than a run: up to
+                // 240 up and 450 across, the planned jump (a step-by-step
+                // simulation of the player movement) decides in the game,
+                // and one that keeps failing is unlinked for the map. The
+                // model alone left out the players' roof climbs: 1168 jumps,
+                // the most used 435 times (106 up over 91)
+                if (!m.speed && gi.cvar("nav_demos_trustplayers", "1", 0)->value > 0) {
+                    float dz = m.b[2] - m.a[2];
+                    float dxy = sqrtf((m.b[0] - m.a[0]) * (m.b[0] - m.a[0]) + (m.b[1] - m.a[1]) * (m.b[1] - m.a[1]));
+                    if (dz <= 240 && dxy <= 450) {
+                        m.speed = min(cap, max(dxy * 1.2f, 200.0f));
+                        twice = dz > 40;
+                        dn_moves_trusted++;
+                    }
+                }
                 if (!m.speed) {
+                    if (getenv("DN_REJ"))   // REJ temporary
+                        gi.dprintf("REJ %d %.0f %.0f %.0f  %.0f %.0f %.0f dxy %.0f dz %.0f\n", c->count, m.a[0], m.a[1], m.a[2], m.b[0], m.b[1], m.b[2],
+                            sqrtf((m.b[0] - m.a[0]) * (m.b[0] - m.a[0]) + (m.b[1] - m.a[1]) * (m.b[1] - m.a[1])), m.b[2] - m.a[2]);
                     dn_moves_jump_rejected++;
                     continue;
                 }
                 m.z2 = twice;       // a double jump: the bot holds jump through the rise
+                if (c->kn >= 2 && c->kn * 3 >= c->count) {
+                    VectorScale(c->kick, 1.0f / c->kn, m.kick);
+                    m.kick_frac = (float)c->kn / c->count;
+                }
                 dn_moves_jump++;
                 dn_moves_double += twice;
             } else {
@@ -724,6 +757,18 @@ static void dn_trail(const mvp_demo_t *demo, const mvp_trail_t *t)
             // in the air: how high above the takeoff it gets
             if (cur != INVALID && st.o[2] > peak)
                 peak = st.o[2];
+            // a second jump in the air: three air samples whose height
+            // curves up where gravity curves it down 8 a frame at 10 Hz
+            // (the ground sample before them is left out: a takeoff part
+            // way into the frame curves up the same)
+            VectorCopy(dn_mv.ao[1], dn_mv.ao[0]);
+            VectorCopy(dn_mv.ao[2], dn_mv.ao[1]);
+            VectorCopy(st.o, dn_mv.ao[2]);
+            if (++dn_mv.an >= 3 && !dn_mv.kicked &&
+                dn_mv.ao[2][2] - 2 * dn_mv.ao[1][2] + dn_mv.ao[0][2] > 4) {
+                dn_mv.kicked = true;
+                VectorCopy(dn_mv.ao[1], dn_mv.kick);
+            }
             air = true;
             crouch |= st.crouch;
             continue;
@@ -755,6 +800,8 @@ static void dn_trail(const mvp_demo_t *demo, const mvp_trail_t *t)
         VectorSubtract(st.o, prev, dn_mv.takeoff_vel);
         VectorScale(dn_mv.takeoff_vel, 10, dn_mv.takeoff_vel);
         dn_mv.takeoff_ok = i > 0 && !st.water;
+        dn_mv.an = 0;
+        dn_mv.kicked = false;
     }
 }
 
@@ -929,12 +976,12 @@ void BOTLIB_NavFromDemos(int max_demos)
         "nav_demos: %d demos, %d trails, %d frames -> %d nodes, %d links\n"
         "  walk %d, crouch %d, drop %d, jump %d, long jump %d, double jump %d, ladder %d, water %d\n"
         "  left out: %d launches that would not make it, %d walks through walls, %d the bots' reachability test refused\n"
-        "  the players' own moves, for the bots: %d jumps (%d of them double jumps, %d out of reach), %d ladders (%d not)\n"
+        "  the players' own moves, for the bots: %d jumps (%d of them double jumps, %d past the model kept for the planner, %d out of reach), %d ladders (%d not)\n"
         "  'sv nav_save' to keep it; the map's next load uses it\n",
         dn.demos, dn.trails, dn.samples, dn.nodes, dn.links,
         dn.walk, dn.crouch, dn.drop, dn.jump, dn.longjump, dn.highjump, dn.ladder, dn.water,
         dn.launch_rejected, dn.walk_rejected, dn.dc_rejected,
-        dn_moves_jump, dn_moves_double, dn_moves_jump_rejected, dn_moves_ladder, dn_moves_ladder_rejected);
+        dn_moves_jump, dn_moves_double, dn_moves_trusted, dn_moves_jump_rejected, dn_moves_ladder, dn_moves_ladder_rejected);
 }
 
 /*
@@ -1085,6 +1132,8 @@ typedef struct {
     int         n;
     op_frame_t  *f;
     byte        wc;             // his weapon class (dn_wclass)
+    byte        has_es;
+    short       es[3];          // where the enemy spawned that round (dn_enemy_spawn)
 } op_run_t;
 
 static op_run_t *op_runs;
@@ -1133,6 +1182,46 @@ static int dn_wclass(const mvp_demo_t *demo, const mvp_trail_t *t)
             bw = w;
         }
     return dn_wclass_of(bw);
+}
+
+/*
+ * Where the other team spawned in his round: a team spawns on one spot,
+ * so the LIGHTS sample most of the enemy's trails share. The way the
+ * enemy comes in decides where a player looks and goes; botlib_opening.c
+ * prefers the pieces recorded with the enemy where its own is.
+ */
+static qboolean dn_enemy_spawn(const mvp_demo_t *demo, const mvp_trail_t *t, short es[3])
+{
+    const mvp_round_t *rd = &demo->rounds[t->round];
+    int best = -1, best_n = 0;
+    for (int a = 0; a < rd->trail_count; a++) {
+        const mvp_trail_t *ta = &demo->trails[rd->trail_first + a];
+        if (ta->team == t->team || !ta->count)
+            continue;
+        vec3_t oa;
+        MvdPath_Origin(&demo->samples[ta->first], oa);
+        int n = 0;
+        for (int b = 0; b < rd->trail_count; b++) {
+            const mvp_trail_t *tb = &demo->trails[rd->trail_first + b];
+            if (tb->team == t->team || !tb->count)
+                continue;
+            vec3_t ob;
+            MvdPath_Origin(&demo->samples[tb->first], ob);
+            if (Distance(oa, ob) < 96)
+                n++;
+        }
+        if (n > best_n) {
+            best_n = n;
+            best = a;
+        }
+    }
+    if (best < 0)
+        return false;
+    vec3_t o;
+    MvdPath_Origin(&demo->samples[demo->trails[rd->trail_first + best].first], o);
+    for (int k = 0; k < 3; k++)
+        es[k] = (short)Q_rint(o[k]);
+    return true;
 }
 
 static int op_trail(const mvp_demo_t *demo, const mvp_trail_t *t)
@@ -1197,6 +1286,7 @@ static int op_trail(const mvp_demo_t *demo, const mvp_trail_t *t)
     op_runs[op_count].n = n;
     op_runs[op_count].f = f;
     op_runs[op_count].wc = dn_wclass(demo, t);
+    op_runs[op_count].has_es = dn_enemy_spawn(demo, t, op_runs[op_count].es);
     op_count++;
     return 1;
 }
@@ -1212,7 +1302,7 @@ static void op_write(int demos)
         gi.cprintf(NULL, PRINT_HIGH, "nav_routes: cannot write %s\n", path);
         return;
     }
-    fprintf(f, "// %s: the players' openings from %d demos, a tenth of a second a frame from LIGHTS - w and the weapon class (1 sniper, 2 M4/MP5, 3 M3/HC, 4 pistols/knife), frames, then x y z yaw pitch flags (1 ground, 2 crouched) each\n", level.mapname, demos);
+    fprintf(f, "// %s: the players' openings from %d demos, a tenth of a second a frame from LIGHTS - w and the weapon class (1 sniper, 2 M4/MP5, 3 M3/HC, 4 pistols/knife), frames, then x y z yaw pitch flags (1 ground, 2 crouched) each, then e and where the enemy spawned that round\n", level.mapname, demos);
     int per[WC_COUNT] = { 0 };
     for (int i = 0; i < op_count; i++) {
         per[op_runs[i].wc]++;
@@ -1221,6 +1311,8 @@ static void op_write(int demos)
             const op_frame_t *o = &op_runs[i].f[k];
             fprintf(f, " %d %d %d %d %d %d", o->o[0], o->o[1], o->o[2], o->yaw, o->pitch, o->flags);
         }
+        if (op_runs[i].has_es)      // at the end: an older reader stops at the frames
+            fprintf(f, " e %d %d %d", op_runs[i].es[0], op_runs[i].es[1], op_runs[i].es[2]);
         fprintf(f, "\n");
         free(op_runs[i].f);
     }
@@ -1250,6 +1342,7 @@ typedef struct {
     int         seen;           // pieces that started in it
     int         count;
     op_frame_t  *f[FL_PER_CELL];
+    short       es[FL_PER_CELL][3];     // where the enemy spawned that round, as op_run_t's
 } fl_cell_t;
 
 static fl_cell_t *fl_cells;
@@ -1278,6 +1371,9 @@ static fl_cell_t *fl_cell(int key, int wc)
 static void fl_trail(const mvp_demo_t *demo, const mvp_trail_t *t)
 {
     int wc = dn_wclass(demo, t);
+    short es[3] = { 0, 0, 0 };
+    if (!dn_enemy_spawn(demo, t, es))
+        es[0] = es[1] = es[2] = -32768;     // unknown
     for (int s0 = MVP_ACTION_FRAMES + 20; s0 + FL_FRAMES < t->count; s0 += FL_EVERY) {
         qboolean ok = true;
         for (int i = s0 - 10; i < s0 + FL_FRAMES && ok; i++)
@@ -1322,6 +1418,7 @@ static void fl_trail(const mvp_demo_t *demo, const mvp_trail_t *t)
         if (!c->f[slot] && !(c->f[slot] = malloc(sizeof(f))))
             continue;
         memcpy(c->f[slot], f, sizeof(f));
+        memcpy(c->es[slot], es, sizeof(es));
     }
 }
 
@@ -1340,7 +1437,7 @@ static void fl_write(void)
     for (int i = 0; i < FL_HASH; i++)
         if (fl_cells[i].key != -1)
             n += fl_cells[i].count;
-    int head[3] = { 0x32574c46, n, FL_FRAMES };     // "FLW2": FLW1 with a weapon class byte before each piece
+    int head[3] = { 0x33574c46, n, FL_FRAMES };     // "FLW3": a weapon class byte and the enemy's spawn (3 shorts, -32768 unknown) before each piece
     fwrite(head, sizeof(head), 1, f);
     for (int i = 0; i < FL_HASH; i++) {
         fl_cell_t *c = &fl_cells[i];
@@ -1351,6 +1448,7 @@ static void fl_write(void)
         for (int k = 0; k < c->count; k++) {
             byte wc = c->wc;
             fwrite(&wc, 1, 1, f);
+            fwrite(c->es[k], sizeof(c->es[k]), 1, f);
             for (int j = 0; j < FL_FRAMES; j++) {
                 const op_frame_t *o = &c->f[k][j];
                 short v[5] = { o->o[0], o->o[1], o->o[2], o->yaw, o->pitch };

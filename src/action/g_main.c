@@ -1338,7 +1338,7 @@ void CycleLights (void)
   Advances the world by 0.1 seconds
   ================
 */
-void G_RunFrame (void)
+static void G_RunFrame_ (void)
 {
 	int i;
 	edict_t *ent;
@@ -1504,6 +1504,26 @@ void G_RunFrame (void)
 			gi.cvar_forceset(maptime->name, va("%d:%02d", gametime / 60, gametime % 60));
 		}
 	}
+}
+
+// SLOWFRAME temporary: frames over 15 ms, for the server lag hunt
+#include <time.h>
+void G_RunFrame (void)
+{
+	struct timespec a, b;
+	clock_gettime(CLOCK_MONOTONIC, &a);
+	G_RunFrame_();
+	clock_gettime(CLOCK_MONOTONIC, &b);
+	double ms = (b.tv_sec - a.tv_sec) * 1000.0 + (b.tv_nsec - a.tv_nsec) / 1e6;
+	extern double dn_prof[24];
+	if (ms > 15) {
+		static const char *nm[24] = { "gm","enemy","path","look","input","allies","","think","respawn","radio","reload","wander","chooseweap","heal","place","client","ladder","attack","opening","hop","lookfield","fight" };
+		char buf[512]; int o = 0;
+		for (int i = 0; i < 24; i++) if (dn_prof[i] >= 2 && nm[i] && nm[i][0]) o += snprintf(buf + o, sizeof(buf) - o, " %s %.0f", nm[i], dn_prof[i]);
+		buf[o] = 0;
+		gi.dprintf("SLOWFRAME %d %.1f ms%s\n", level.framenum, ms, buf);
+	}
+	memset(dn_prof, 0, sizeof(dn_prof));
 }
 
 

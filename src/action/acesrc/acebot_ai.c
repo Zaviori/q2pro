@@ -334,10 +334,14 @@ void BOTLIB_PickLongRangeGoal(edict_t* self)
 		
 		// // Random node
 		int retries = 0;
+			// stop at the first that works: counting only the failures, it
+			// kept pathfinding till ten had failed - dozens of searches in one
+			// frame on a well-linked nav, the server's 100-300 ms hitches
 			while (retries < max_random_retries)
 			{
-				if (!BOTLIB_ChooseRandomNode(self, 128))
-					retries++;
+				if (BOTLIB_ChooseRandomNode(self, 128))
+					return;
+				retries++;
 			}
 	}
 
@@ -1283,6 +1287,7 @@ qboolean BOTLIB_FindEnemy(edict_t *self)
 			if (him >= 0 && him < MAX_EDICTS_BOTS)
 				bot_sense[me_num].avoid_until[him] = 0;     // he shot us: no letting him be
 			bot_sense[me_num].flee_until = 0;
+			BOTLIB_KnowHurt(self, self->client->attacker);  // hit: where from, about
 		}
 		bot_sense[me_num].health = self->health;
 	}
@@ -1371,7 +1376,10 @@ qboolean BOTLIB_FindEnemy(edict_t *self)
 					gi.dprintf("LOS %d c%d c%d %s dist %.0f\n", (int)level.framenum, me_num, (int)(players[i] - g_edicts),
 						!nt ? "nofov" : !tf ? "notfight" : "taken", Distance(self->s.origin, players[i]->s.origin));
 				}
-				if (bot_notices(self, players[i]) && bot_takes_fight(self, players[i])) {
+				qboolean noticed = bot_notices(self, players[i]);
+				if (noticed)
+					BOTLIB_KnowSeen(self, players[i]);
+				if (noticed && bot_takes_fight(self, players[i])) {
 					weight += VISIBLE_WEIGHT + INFRONT_WEIGHT;
 					int him = players[i] - g_edicts;
 					if (me_num >= 1 && me_num < MAX_EDICTS_BOTS && him >= 0 && him < MAX_EDICTS_BOTS)

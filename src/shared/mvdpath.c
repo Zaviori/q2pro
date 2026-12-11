@@ -26,6 +26,7 @@ reads the same demos in python:
 #include <stdio.h>
 #endif
 
+#define ROUND_OVER_FRAMES   5
 #define MVD_MAGIC_STR       "MVD2"
 #define MVD_PROTOCOL        37
 #define MVD_VERSION_FLAGS   2012        // from this version the flags are a word of their own
@@ -585,6 +586,19 @@ static void sample_frame(parser_t *ps)
         }
         sample(ps, slot, &ps->buf[slot * WINDOW_FRAMES + ps->bufcount[slot]++]);
     }
+
+    // a team all dead: the round is decided, whatever the server says 5 s
+    // later (its tie check) - the rest is the survivors' walk about
+    int had[2] = { 0, 0 }, alive[2] = { 0, 0 };
+    for (slot = 0; slot < MAX_CLIENTS; slot++) {
+        if (ps->team[slot] < 0)
+            continue;
+        had[ps->team[slot]]++;
+        if (ps->alive[slot])
+            alive[ps->team[slot]]++;
+    }
+    if (had[0] && had[1] && (!alive[0] || !alive[1]) && ps->end_f > ps->frame + ROUND_OVER_FRAMES)
+        ps->end_f = ps->frame + ROUND_OVER_FRAMES;
 }
 
 static void parse_frame(parser_t *ps, rd_t *r)
@@ -592,6 +606,21 @@ static void parse_frame(parser_t *ps, rd_t *r)
     rd_skip(r, rd_byte(r));             // portal bits
     parse_playerstate(ps, r);
     parse_entities(ps, r);
+}
+
+/*
+ * "The round is over:" (WonGame's print, a bprintf to all): what comes
+ * after it is the wait for the next LIGHTS - the survivors walking about
+ * with the round decided, a fifth of every player's frames before this
+ * (14 s a round), dropping off roofs as nobody would with an enemy
+ * alive. The window ends half a second on, for the last man's death to
+ * be seen.
+ */
+
+static void round_over(parser_t *ps, const char *text)
+{
+    if (ps->open >= 0 && strstr(text, "The round is over") && ps->end_f > ps->frame + ROUND_OVER_FRAMES)
+        ps->end_f = ps->frame + ROUND_OVER_FRAMES;
 }
 
 static void centerprint(parser_t *ps, const char *text)
@@ -629,6 +658,7 @@ static void parse_unicast(parser_t *ps, rd_t *r, int length)
             rd_byte(&sub);
             rd_string(&sub, text, sizeof(text));
             // the obituaries come this way too, a print to each client
+            round_over(ps, text);
             if (strlen(ps->prints) + strlen(text) + 2 < sizeof(ps->prints) && !strstr(ps->prints, text)) {
                 Q_strlcat(ps->prints, text, sizeof(ps->prints));
                 Q_strlcat(ps->prints, "\n", sizeof(ps->prints));
@@ -773,6 +803,7 @@ static bool parse_block(parser_t *ps, rd_t *r, char *err, size_t errlen)
             rd_string(r, text, sizeof(text));
             // kept for the deaths of this block: the obituary names the killer
             centerprint(ps, text);     // a bots' test game marks its rounds this way (bot_demo_marks)
+            round_over(ps, text);
             if (strlen(ps->prints) + strlen(text) + 2 < sizeof(ps->prints)) {
                 Q_strlcat(ps->prints, text, sizeof(ps->prints));
                 Q_strlcat(ps->prints, "\n", sizeof(ps->prints));

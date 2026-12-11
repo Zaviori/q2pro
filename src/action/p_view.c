@@ -752,6 +752,8 @@ void P_FallingDamage (edict_t * ent)
 			gi.cprintf(ent, PRINT_HIGH, "Fall Damage: %d\n", damage);
 			ent->client->resp.jmp_falldmglast = damage;
 		} else {
+		if (ent->is_bot)
+			BOTLIB_FallNote(ent, damage);   // FALL temporary
 		T_Damage (ent, world, world, dir, ent->s.origin, vec3_origin,
 			damage, 0, 0, MOD_FALLING);
 		}

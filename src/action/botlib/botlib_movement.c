@@ -4951,6 +4951,15 @@ void BOTLIB_Look(edict_t* self, usercmd_t* ucmd)
 			// his legs round a corner; his middle otherwise
 			if (self->enemy->maxs[2] != CROUCHING_MAXS2)
 				self->bot.bi.look_at[2] += BOTLIB_EnemyAimDz(self);
+			// from the eye it shoots from: the aim was taken from the
+			// origin, right for a standing eye (22 up) - crouched (-2) it
+			// came 24 units low, at his thighs, and the pistols' spread put
+			// the low half into the floor (crouched pistol shots 17 units
+			// under his chest, standing ones 14 over)
+			// Now from the eye to bot_aimeye_z (22) over his middle - where
+			// a standing bot's aim always went - whatever the stance
+			if (gi.cvar("bot_aimeye", "1", 0)->value > 0)
+				self->bot.bi.look_at[2] -= self->viewheight - gi.cvar("bot_aimeye_z", "22", 0)->value;
 		}
 		else // Look where enemy was last
 		{

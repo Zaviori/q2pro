@@ -859,6 +859,11 @@ void T_Damage (edict_t * targ, edict_t * inflictor, edict_t * attacker, const ve
 		// all things that have at least some instantaneous damage, i.e. bruising/falling
 		if (instant_dam)
 			targ->health = targ->health - take;
+#ifndef NO_BOTS
+		// a bot knows its own hits, as a player does from "You hit..."
+		if (instant_dam && client && attacker && attacker != targ && attacker->is_bot && attacker->client)
+			BOTLIB_NoteHit(attacker, targ, take);
+#endif
 
 		if (targ->health <= 0)
 		{

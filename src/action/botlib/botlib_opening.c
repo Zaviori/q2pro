@@ -18,6 +18,8 @@
 #include "botlib.h"
 
 #define OP_MAX_RUNS     4096
+#define OP_SIDES        16      // enemy spawns told apart
+#define OP_SIDE_NEAR    128     // a spawn this near another is the same
 #define OP_START_XY     24      // a run is this bot's if it started this near
 #define OP_START_Z      40
 #define OP_CATCH_UP     4.0f    // per second: how fast it closes on where the player was
@@ -41,7 +43,13 @@ typedef struct {
 	byte        dj, jumps;  // double jumps, jumps
 	byte        fast;       // longest run at DF_FAST or more, frames
 	byte        wc;         // the weapon class the player carried (botlib_demonav.c's dn_wclass), 0 unknown
+	signed char side;       // where the enemy spawned that round: index into op.side, -1 unknown
+	byte        hurt;       // a fall in it fast enough to hurt (over ~520 u/s down)
+	byte        role;       // openings: OPR_RUSH, OPR_HOLD, OPR_SNIPE (0 unknown) - op_rate_roles
+	short       climb_t;    // the frame its first climb takes off (a jump landing over 48 up), -1 none
 } op_run_t;
+
+enum { OPR_NONE, OPR_RUSH, OPR_HOLD, OPR_SNIPE };
 
 static struct {
 	char        map[MAX_QPATH];
@@ -50,6 +58,8 @@ static struct {
 	int         count;      // openings first, then the flows' pieces
 	int         nopen;
 	int         *cell_key, *cell_head, *next;   // the pieces by where they start
+	vec3_t      side[OP_SIDES];     // the enemy spawns the pieces were recorded with
+	int         nsides;
 } op;
 
 #define FL_CELL         96      // as botlib_demonav.c files them
@@ -88,6 +98,21 @@ static struct {
 	int     bad_until;      // a launch it could not make: pieces from there barred till then
 	vec3_t  bad_at;         // where it stood
 	float   kick_top;       // and the height it makes for
+	int     role, role_t0;  // its role this round (OPR_*), and the round's LIGHTS frame
+	int     view_src;       // VIEW temporary: 1 his, 2 heard, 3 plan, 4 approach, 5 fight
+	int     resync;         // frames the piece's clock was set back, waiting for the bot (op_play)
+	int     role_switch_at; // a rusher turning holder or the other way, then (0: not)
+	int     push_checked, push_from;    // when it last weighed pushing, and since when it is (0: not)
+	int     push_why;       // 1 more alive than them, 2 more near the foe than he has
+	vec3_t  push_at;        // the foe's place it pushes on
+	int     perch, perch_until, perch_rest; // the perch it walks to (-1 none), till when, and none again before
+	int     ledge, ledge_until, ledge_rest; // the climb's landing node it goes up to, till when, none again before
+	int     chain_roll;     // the hard jump the chain was rolled for (hard_at)
+	qboolean commit;        // this sighting, in an opening: run it on
+	int     roof, roof_node, roof_until, roof_rest, roof_look;  // roof mode (ROOF_*), its goal node, till when, none again before, next look for a peek
+	vec3_t  roof_at;
+	qboolean chain_on;
+	vec3_t  ledge_at;
 } op_bot[MAX_CLIENTS + 1];
 static void op_shift(edict_t *self, int me, int t, vec3_t out);
 
@@ -105,7 +130,22 @@ static void OP_Free(void)
 	free(op.next);
 	op.runs = NULL;
 	op.cell_key = op.cell_head = op.next = NULL;
-	op.count = op.nopen = 0;
+	op.count = op.nopen = op.nsides = 0;
+}
+
+// the side a recorded enemy spawn stands for, added if new; -1 none
+static int op_side_of(const short es[3], qboolean add)
+{
+	if (es[0] == -32768)
+		return -1;
+	vec3_t o = { es[0], es[1], es[2] };
+	for (int i = 0; i < op.nsides; i++)
+		if (Distance(o, op.side[i]) < OP_SIDE_NEAR)
+			return i;
+	if (!add || op.nsides >= OP_SIDES)
+		return -1;
+	VectorCopy(o, op.side[op.nsides]);
+	return op.nsides++;
 }
 
 static int fl_key(float x, float y, float z)
@@ -141,12 +181,13 @@ static void FL_Load(const char *dir)
 	FILE *f = fopen(path, "rb");
 	if (!f)
 		return;
-	if (fread(head, sizeof(head), 1, f) != 1 || (head[0] != 0x31574c46 && head[0] != 0x32574c46) || head[1] <= 0 || head[1] > 1000000 || head[2] < 2 || head[2] > 600) {
+	if (fread(head, sizeof(head), 1, f) != 1 || (head[0] != 0x31574c46 && head[0] != 0x32574c46 && head[0] != 0x33574c46) || head[1] <= 0 || head[1] > 1000000 || head[2] < 2 || head[2] > 600) {
 		fclose(f);
 		return;
 	}
 	int n = head[1], frames = head[2];
-	qboolean tagged = head[0] == 0x32574c46;    // FLW2: a weapon class byte before each piece
+	qboolean tagged = head[0] != 0x31574c46;    // FLW2: a weapon class byte before each piece
+	qboolean sided = head[0] == 0x33574c46;     // FLW3: and the enemy's spawn
 	op_run_t *runs = realloc(op.runs, sizeof(*runs) * (op.count + n));
 	if (!runs) {
 		fclose(f);
@@ -165,7 +206,10 @@ static void FL_Load(const char *dir)
 	int got = 0;
 	for (int i = 0; i < n; i++) {
 		byte wc = 0;
+		short es[3] = { -32768, 0, 0 };
 		if (tagged && fread(&wc, 1, 1, f) != 1)
+			break;
+		if (sided && fread(es, sizeof(es), 1, f) != 1)
 			break;
 		op_frame_t *fr = malloc(sizeof(*fr) * frames);
 		if (!fr)
@@ -192,6 +236,7 @@ static void FL_Load(const char *dir)
 		op.runs[idx].n = frames;
 		op.runs[idx].f = fr;
 		op.runs[idx].wc = wc;
+		op.runs[idx].side = op_side_of(es, true);
 		int h = fl_slot(fl_key(fr[0].o[0], fr[0].o[1], fr[0].o[2]), true);
 		if (h < 0) {
 			free(fr);
@@ -291,6 +336,17 @@ static void OP_Load(void)
 			free(fr);
 			continue;
 		}
+		short es[3] = { -32768, 0, 0 };
+		while (*p == ' ')
+			p++;
+		if (*p == 'e') {    // where the enemy spawned that round
+			p++;
+			for (int j = 0; j < 3; j++) {
+				es[j] = (short)strtol(p, &e, 10);
+				p = e;
+			}
+		}
+		op.runs[op.count].side = op_side_of(es, true);
 		op.runs[op.count].n = n;
 		op.runs[op.count].f = fr;
 		op.runs[op.count].wc = (byte)(wc & 255);
@@ -543,6 +599,180 @@ static qboolean fg_rush_floor(edict_t *self, const vec3_t dir)
 	return true;
 }
 
+/*
+ * Bursts at range, then cover. Players with an M4 or MP5 at a man 1000+
+ * away fire a burst (6-7 shots at the median), and 2.3 s pass before the
+ * next; 76-80% of them move 96 units or more in the 1.5 s after it - off
+ * the line, to cover. The bots fired bursts of 3-4 with half a second
+ * between, and stood more (55-74% moved). Past bot_burst_range (800) a
+ * bot's automatic now fires a burst of 4-10 shots, then holds fire for
+ * bot_burst_pause (1.5-3 s; 1-2 s under 1000) and takes the nearest cover
+ * from him within 350 - a node it stands on (as high, 48 up or down)
+ * with him out of sight from it - or, with none, steps sideways off the
+ * line. A man closer than 500 ends it: that is a fight.
+ */
+static struct { int shots, len, hold_until, cover_until; vec3_t cover; qboolean has_cover; float side;
+	int sight_from, sight_last, closein_until; float sight_d; int last_shot, next_ok; } burst[MAX_CLIENTS + 1];
+
+/*
+ * A glimpse far off: a man in sight past bot_glimpse_range (1000) gets a
+ * short first burst (2-4 shots; a quarter of the time 10) - and if he was in sight under
+ * bot_glimpse_time (1.5 s) and gone, the bot goes after him for 8 s, to
+ * fight him close (fl_choose hunts, whatever the role) - not the sniper
+ * rifle, whose fight that is, nor on a roof (its rules hold there)
+ */
+static qboolean roof_on(edict_t *self);
+static qboolean glimpse_closein(edict_t *self, int me)
+{
+	float gr = gi.cvar("bot_glimpse_range", "1000", 0)->value;
+	if (gr <= 0 || self->bot.see_enemies)
+		return false;
+	if (level.framenum < burst[me].closein_until && level.framenum >= burst[me].closein_until - 8 * HZ)
+		return true;
+	if (!burst[me].sight_last || level.framenum < burst[me].sight_last || level.framenum - burst[me].sight_last > 3 * HZ ||
+		burst[me].sight_last - burst[me].sight_from >= gi.cvar("bot_glimpse_time", "1.5", 0)->value * HZ || burst[me].sight_d < gr ||
+		(self->client->weapon && self->client->weapon->typeNum == SNIPER_NUM) || roof_on(self))
+		return false;
+	burst[me].closein_until = level.framenum + 8 * HZ;
+	if (getenv("DN_SEE"))   // GLIMPSE temporary
+		gi.dprintf("GLIMPSE %d c%d d %.0f seen %.1f s: after him\n", (int)level.framenum, me, burst[me].sight_d, (burst[me].sight_last - burst[me].sight_from) / (float)HZ);
+	burst[me].sight_last = 0;
+	return true;
+}
+
+static qboolean cover_find(edict_t *self, const vec3_t at, vec3_t out)
+{
+	vec3_t p = { at[0], at[1], at[2] + 16 };
+	float bd = 1e9f;
+	qboolean found = false;
+	for (int n = 0; n < numnodes; n++) {
+		if (fabsf(nodes[n].origin[2] - self->s.origin[2]) > 48)
+			continue;
+		float d = Distance(nodes[n].origin, self->s.origin);
+		if (d < 64 || d > 350 || d >= bd)
+			continue;
+		vec3_t eye = { nodes[n].origin[0], nodes[n].origin[1], nodes[n].origin[2] + 22 };
+		if (gi.trace(eye, NULL, NULL, p, NULL, MASK_SOLID).fraction == 1)
+			continue;       // in his sight
+		// the way there straight and with floor (no cover over a drop)
+		trace_t tr = gi.trace(self->s.origin, self->mins, self->maxs, nodes[n].origin, self, MASK_PLAYERSOLID);
+		if (tr.fraction < 0.9f)
+			continue;
+		bd = d;
+		VectorCopy(nodes[n].origin, out);
+		found = true;
+	}
+	return found;
+}
+
+qboolean BOTLIB_CoverActive(edict_t *self)
+{
+	int me = self - g_edicts;
+	return me >= 1 && me <= MAX_CLIENTS && level.framenum < burst[me].cover_until && level.framenum >= burst[me].cover_until - 4 * HZ;
+}
+
+void BOTLIB_BurstTick(edict_t *self, bot_input_t *bi, usercmd_t *ucmd)
+{
+	int me = self - g_edicts;
+	float range = gi.cvar("bot_burst_range", "800", 0)->value;
+	int tn = self->client && self->client->weapon ? self->client->weapon->typeNum : 0;
+	if (me < 1 || me > MAX_CLIENTS)
+		return;
+	if (self->bot.see_enemies && self->enemy) {
+		// how long he has been in sight, and how far
+		if (burst[me].sight_last != level.framenum - 1 && burst[me].sight_last != level.framenum) {
+			burst[me].sight_from = level.framenum;
+			// a new sight far off: the first burst a few shots - or, now
+			// and then (bot_glimpse_long, 0.25), the whole 10
+			if (Distance(self->s.origin, self->enemy->s.origin) >= gi.cvar("bot_glimpse_range", "1000", 0)->value) {
+				burst[me].shots = 0;
+				burst[me].len = random() < gi.cvar("bot_glimpse_long", "0.25", 0)->value ? 10 : 2 + rand() % 3;
+			}
+		}
+		burst[me].sight_last = level.framenum;
+		burst[me].sight_d = Distance(self->s.origin, self->enemy->s.origin);
+		burst[me].closein_until = 0;
+	}
+	float gr = gi.cvar("bot_glimpse_range", "1000", 0)->value;
+	qboolean glimpse = self->bot.see_enemies && self->enemy && gr > 0 && burst[me].sight_d >= gr && level.framenum - burst[me].sight_from < HZ;
+	qboolean pistol = tn == MK23_NUM || tn == DUAL_NUM;
+	if (range <= 0 || (tn != M4_NUM && tn != MP5_NUM && !(pistol && glimpse)) || !self->enemy || !self->bot.see_enemies) {
+		burst[me].shots = 0;
+		return;
+	}
+	float d = Distance(self->s.origin, self->enemy->s.origin);
+	if (d < 500) {
+		burst[me].shots = 0;
+		burst[me].hold_until = burst[me].cover_until = 0;
+		return;
+	}
+	if (level.framenum < burst[me].hold_until && level.framenum >= burst[me].hold_until - 4 * HZ) {
+		ucmd->buttons &= ~BUTTON_ATTACK;
+		bi->actionflags &= ~ACTION_ATTACK;
+		return;
+	}
+	if (d < range || !(ucmd->buttons & BUTTON_ATTACK))
+		return;
+	// a burst cut short (the aim off him a moment, him behind something):
+	// a burst all the same, and the pause after it - the bots' bursts at
+	// range ran 3 shots with 0.6 s between, the players' 6-7 with 2.3 s
+	if (burst[me].shots >= 2 && level.framenum - burst[me].last_shot > 2) {
+		burst[me].next_ok = burst[me].last_shot + (int)((d < 1000 ? 1 + random() : 1.5f + 1.5f * random()) * gi.cvar("bot_burst_pause", "1", 0)->value * HZ);
+		burst[me].shots = 0;
+	}
+	if (level.framenum < burst[me].next_ok && level.framenum >= burst[me].next_ok - 4 * HZ) {
+		ucmd->buttons &= ~BUTTON_ATTACK;
+		bi->actionflags &= ~ACTION_ATTACK;
+		return;
+	}
+	burst[me].last_shot = level.framenum;
+	if (!burst[me].len)
+		burst[me].len = 4 + rand() % 7;
+
+	if (pistol && self->client->weaponstate != WEAPON_READY)
+		return;                             // (a pistol's shots, not its frames)
+	if (++burst[me].shots < burst[me].len)
+		return;
+	// the burst is out: hold, and off the line
+	burst[me].shots = 0;
+	burst[me].len = 4 + rand() % 7;
+	float pause = (d < 1000 ? 1 + random() : 1.5f + 1.5f * random()) * gi.cvar("bot_burst_pause", "1", 0)->value;
+	burst[me].hold_until = level.framenum + (int)(pause * HZ);
+	burst[me].cover_until = level.framenum + (int)(min(pause, 1.5f) * HZ);
+	burst[me].has_cover = cover_find(self, self->enemy->s.origin, burst[me].cover);
+	burst[me].side = (rand() & 1) ? 1 : -1;
+	if (getenv("DN_SEE"))   // BURST temporary
+		gi.dprintf("BURST %d c%d d %.0f pause %.1f cover %d\n", (int)level.framenum, me, d, pause, burst[me].has_cover);
+}
+
+// the move to cover: as the close-gun rush moves, the aim botlib's
+static qboolean fg_cover_run(edict_t *self, int me, float yaw, usercmd_t *ucmd)
+{
+	vec3_t to;
+	if (burst[me].has_cover) {
+		VectorSubtract(burst[me].cover, self->s.origin, to);
+		to[2] = 0;
+		if (VectorNormalize(to) < 24)
+			return false;   // there
+	} else if (self->enemy) {
+		vec3_t e = { self->enemy->s.origin[0] - self->s.origin[0], self->enemy->s.origin[1] - self->s.origin[1], 0 };
+		VectorNormalize(e);
+		VectorSet(to, -e[1] * burst[me].side, e[0] * burst[me].side, 0);
+	} else
+		return false;
+	if (!fg_rush_floor(self, to))
+		return false;
+	vec3_t vd, v = { self->velocity[0], self->velocity[1], 0 }, wish;
+	VectorScale(to, 400, vd);
+	float keys = BOTLIB_BestPush(v, vd, self->groundentity != NULL, wish);
+	vec3_t angles = { 0, yaw, 0 }, forward, right;
+	AngleVectors(angles, forward, right, NULL);
+	ucmd->upmove = 0;
+	ucmd->forwardmove = keys * DotProduct(wish, forward);
+	ucmd->sidemove = keys * DotProduct(wish, right);
+	return true;
+}
+
 qboolean BOTLIB_FightRun(edict_t *self, bot_input_t *bi, usercmd_t *ucmd)
 {
 	static cvar_t *bot_fightmoves;
@@ -555,6 +785,11 @@ qboolean BOTLIB_FightRun(edict_t *self, bot_input_t *bi, usercmd_t *ucmd)
 	float yaw = bi->viewangles[YAW];
 	int tn = self->client->weapon->typeNum;
 	qboolean close_gun = tn == HC_NUM || tn == M3_NUM || tn == KNIFE_NUM;
+	if (BOTLIB_CoverActive(self) && fg_cover_run(self, me, yaw, ucmd)) {
+		fg_bot[me].piece = -1;
+		fg_bot[me].crouched = false;
+		return true;
+	}
 	if (close_gun && self->enemy && gi.cvar("bot_closerush", "1", 0)->value > 0) {
 		// a gun that does not reach him from here: a player with one runs
 		// at him, weaving, upright - the bots crouched and sat at range not
@@ -655,9 +890,10 @@ typedef struct {
 
 static lf_cell_t *lf;
 
-static long long lf_key(const vec3_t o, int oct)
+// side: 0 every round, 1 + op.side's index those with the enemy there
+static long long lf_key(const vec3_t o, int oct, int side)
 {
-	return (long long)fl_key(o[0], o[1], o[2]) * 16 + oct;
+	return ((long long)fl_key(o[0], o[1], o[2]) * 16 + oct) * (OP_SIDES + 1) + side;
 }
 
 static lf_cell_t *lf_find(long long key, qboolean add)
@@ -698,33 +934,43 @@ static void LF_Build(void)
 			vec3_t o, ang, fwd;
 			op_origin(a, o);
 			int oct = lf_oct((b->o[0] - a->o[0]) * 10.0f, (b->o[1] - a->o[1]) * 10.0f);
-			lf_cell_t *c = lf_find(lf_key(o, oct), true);
-			if (!c)
-				continue;
-			if (!c->n) {
-				VectorClear(c->v);
-				c->crouched = 0;
-			}
-			c->crouched += (a->flags & OPF_CROUCH) != 0;
 			VectorSet(ang, a->pitch * 0.1f, a->yaw * 0.1f, 0);
 			AngleVectors(ang, fwd, NULL, NULL);
-			VectorAdd(c->v, fwd, c->v);
-			c->n++;
-			frames++;
+			// into every round's view, and its side's
+			int sides[2] = { 0, 1 + run->side };
+			for (int si = 0; si < (run->side >= 0 ? 2 : 1); si++) {
+				int side = sides[si];
+				lf_cell_t *c = lf_find(lf_key(o, oct, side), true);
+				if (!c)
+					continue;
+				if (!c->n) {
+					VectorClear(c->v);
+					c->crouched = 0;
+				}
+				c->crouched += (a->flags & OPF_CROUCH) != 0;
+				VectorAdd(c->v, fwd, c->v);
+				c->n++;
+				if (!side)
+					frames++;
+			}
 		}
 	}
-	gi.dprintf("bot look field: %d frames of the players' views\n", frames);
+	int used = 0;
+	for (int i = 0; i < LF_HASH; i++)
+		used += lf[i].key != -1;
+	gi.dprintf("bot look field: %d frames of the players' views, %d places, %d enemy spawns told apart\n", frames, used, op.nsides);
 }
 
-// the players' view here, moving this way: false if they never were
-static qboolean lf_view(const vec3_t o, int oct, vec3_t ang)
+// the players' view here, moving this way, in the rounds the enemy came
+// from this side (-1: all of them): false if they never were
+static qboolean lf_view_side(const vec3_t o, int oct, int side, vec3_t ang)
 {
 	vec3_t sum = { 0, 0, 0 };
 	int n = 0;
 	for (int dx = -1; dx <= 1; dx++)
 		for (int dy = -1; dy <= 1; dy++) {
 			vec3_t p = { o[0] + dx * FL_CELL, o[1] + dy * FL_CELL, o[2] };
-			lf_cell_t *c = lf_find(lf_key(p, oct), false);
+			lf_cell_t *c = lf_find(lf_key(p, oct, side + 1), false);
 			if (!c || !c->n)
 				continue;
 			float w = (dx || dy) ? 1 : 3;
@@ -737,6 +983,11 @@ static qboolean lf_view(const vec3_t o, int oct, vec3_t ang)
 	if (ang[PITCH] > 180)
 		ang[PITCH] -= 360;
 	return true;
+}
+
+static qboolean lf_view(const vec3_t o, int oct, int side, vec3_t ang)
+{
+	return (side >= 0 && lf_view_side(o, oct, side, ang)) || lf_view_side(o, oct, -1, ang);
 }
 
 static struct {
@@ -754,7 +1005,7 @@ static float lf_crouch_rate(const vec3_t o, int oct)
 	for (int dx = -1; dx <= 1; dx++)
 		for (int dy = -1; dy <= 1; dy++) {
 			vec3_t p = { o[0] + dx * FL_CELL, o[1] + dy * FL_CELL, o[2] };
-			lf_cell_t *cell = lf_find(lf_key(p, oct), false);
+			lf_cell_t *cell = lf_find(lf_key(p, oct, 0), false);
 			if (cell && cell->n) {
 				n += cell->n;
 				c += cell->crouched;
@@ -787,33 +1038,61 @@ void BOTLIB_CrouchField(edict_t *self, usercmd_t *ucmd)
 // the steps are: the bots' first sighting of a round was a median 28
 // degrees off their aim, 55% of them gone again within 0.3 s, and they
 // fired first 2-3 s after players do (10 Dec 2026). *ang: the view to him
+// can it hear him: his running steps (no slippers) within bot_hear_steps,
+// his shots (no silencer) within bot_hear_shots, where the sound carries
+static qboolean bot_audible(edict_t *self, edict_t *e, float d)
+{
+	static cvar_t *steps, *shots;
+	if (!steps) {
+		steps = gi.cvar("bot_hear_steps", "1000", 0);
+		shots = gi.cvar("bot_hear_shots", "2000", 0);
+	}
+	qboolean noisy = false;
+	float sp = sqrtf(e->velocity[0] * e->velocity[0] + e->velocity[1] * e->velocity[1]);
+	if (d < steps->value && e->groundentity && sp > 150 && !INV_AMMO(e, SLIP_NUM))
+		noisy = true;
+	if (d < shots->value && (e->client->weaponstate == WEAPON_FIRING || e->client->weaponstate == WEAPON_BURSTING) && !INV_AMMO(e, SIL_NUM))
+		noisy = true;
+	return noisy && gi.inPHS(self->s.origin, e->s.origin);
+}
+
+static int op_heard_at[MAX_CLIENTS + 1];     // the frame it last turned to steps it heard, +1
+
+// turning to something it heard this frame: the turn limit gives it the flick
+qboolean BOTLIB_HeardNow(edict_t *self)
+{
+	int me = self - g_edicts;
+	return me >= 1 && me <= MAX_CLIENTS && op_heard_at[me] == level.framenum + 1;
+}
+
 static qboolean op_heard(edict_t *self, vec3_t ang)
 {
 	if (self->bot.see_enemies || !self->client || !BOTLIB_FireAB(self) || BOTLIB_SkillLevel(self) <= gi.cvar("bot_hearskill", "5", 0)->value)
 		return false;
-	float steps = gi.cvar("bot_hear_steps", "1000", 0)->value, shots = gi.cvar("bot_hear_shots", "2000", 0)->value;
-	edict_t *best = NULL;
-	float best_d = 1e9f;
-	for (int i = 1; i <= game.maxclients; i++) {
+	// everyone it hears, the ones shooting first, then the nearest: the
+	// first with a place in sight he comes to (the nearest alone, steps
+	// under a roof, left a bot on it back to the man shooting at it)
+	edict_t *cand[MAX_CLIENTS];
+	float key[MAX_CLIENTS];
+	int nc = 0;
+	for (int i = 1; i <= game.maxclients && nc < MAX_CLIENTS; i++) {
 		edict_t *e = g_edicts + i;
 		if (e == self || !e->inuse || !e->client || e->health <= 0 || e->solid != SOLID_BBOX || OnSameTeam(self, e))
 			continue;
 		float d = Distance(self->s.origin, e->s.origin);
-		if (d >= best_d)
+		if (!bot_audible(self, e, d))
 			continue;
-		qboolean noisy = false;
-		float sp = sqrtf(e->velocity[0] * e->velocity[0] + e->velocity[1] * e->velocity[1]);
-		if (d < steps && e->groundentity && sp > 150 && !INV_AMMO(e, SLIP_NUM))
-			noisy = true;
-		if (d < shots && (e->client->weaponstate == WEAPON_FIRING || e->client->weaponstate == WEAPON_BURSTING) && !INV_AMMO(e, SIL_NUM))
-			noisy = true;
-		if (!noisy || !gi.inPHS(self->s.origin, e->s.origin))
-			continue;
-		best = e;
-		best_d = d;
+		qboolean shooting = e->client->weaponstate == WEAPON_FIRING || e->client->weaponstate == WEAPON_BURSTING;
+		int j = nc++;
+		float kk = d - (shooting ? 100000 : 0);
+		while (j > 0 && key[j - 1] > kk) {
+			cand[j] = cand[j - 1];
+			key[j] = key[j - 1];
+			j--;
+		}
+		cand[j] = self == e ? NULL : e;
+		key[j] = kk;
 	}
-	if (!best)
-		return false;
 	// not at him through the wall - at where he will come into view: on
 	// along his way ("bot_hear_lead", 1.5 s), the first point its eyes reach
 	// (aimed at him behind the wall the bots looked away from the corners
@@ -821,15 +1100,24 @@ static qboolean op_heard(edict_t *self, vec3_t ang)
 	vec3_t eyes = { self->s.origin[0], self->s.origin[1], self->s.origin[2] + self->viewheight }, p, dir;
 	float lead = gi.cvar("bot_hear_lead", "1.5", 0)->value;
 	qboolean found = false;
-	for (float t = 0; t <= lead && !found; t += 0.1f) {
-		VectorMA(best->s.origin, t, best->velocity, p);
-		p[2] = best->s.origin[2] + best->viewheight;
-		trace_t tr = gi.trace(eyes, NULL, NULL, p, self, MASK_SOLID);
-		if (tr.fraction >= 1) {
-			// and his way there is open (not through the wall he runs at)
-			trace_t tw = gi.trace(best->s.origin, best->mins, best->maxs, (vec3_t){ p[0], p[1], best->s.origin[2] }, best, MASK_PLAYERSOLID);
-			found = tw.fraction >= 1;
-			break;
+	edict_t *best = NULL;
+	float best_d = 0;
+	for (int c = 0; c < nc && c < 4 && !found; c++) {
+		edict_t *e = cand[c];
+		for (float t = 0; t <= lead && !found; t += 0.1f) {
+			VectorMA(e->s.origin, t, e->velocity, p);
+			p[2] = e->s.origin[2] + e->viewheight;
+			trace_t tr = gi.trace(eyes, NULL, NULL, p, self, MASK_SOLID);
+			if (tr.fraction >= 1) {
+				// and his way there is open (not through the wall he runs at)
+				trace_t tw = gi.trace(e->s.origin, e->mins, e->maxs, (vec3_t){ p[0], p[1], e->s.origin[2] }, e, MASK_PLAYERSOLID);
+				found = tw.fraction >= 1;
+				break;
+			}
+		}
+		if (found) {
+			best = e;
+			best_d = Distance(self->s.origin, e->s.origin);
 		}
 	}
 	if (!found)
@@ -840,7 +1128,528 @@ static qboolean op_heard(edict_t *self, vec3_t ang)
 		ang[PITCH] -= 360;
 	if (getenv("DN_POS"))   // HEAR temporary
 		gi.dprintf("HEAR %d c%d c%d dist %.0f\n", (int)level.framenum, (int)(self - g_edicts), (int)(best - g_edicts), best_d);
+	if (self - g_edicts >= 1 && self - g_edicts <= MAX_CLIENTS)
+		op_heard_at[self - g_edicts] = level.framenum + 1;
 	return true;
+}
+
+/*
+ * Where the enemy comes from: at LIGHTS each team's spawn spots are taken
+ * (the living players' positions), and the shortest ways out of them over
+ * the nav graph are worked out (a Dijkstra from all of them at once, again
+ * whenever one of that team dies: the spawns of the living). A bot with no
+ * one in sight looks along the enemy's way to it - at the farthest point of
+ * that way it can see, the corner he would come round ("bot_spawnlook",
+ * the weight given it against the players' recorded views, fading to a
+ * quarter over "bot_spawnlook_fade" (45) seconds of the round, as the
+ * enemy spreads out). Players know which side the other team starts on;
+ * the bots' look field, summed over rounds with the enemy on either side,
+ * cancelled out in the middle of the map.
+ */
+#define TV_MAXCHAIN 40
+static struct {
+	int     n;              // numnodes it was built for
+	float   *dist;
+	short   *parent;        // next node on the way back to a spawn
+	unsigned alive;         // the team's living players it was built from
+	int     built_at;
+} tv_team[3];
+static int tv_lca_frame = -1;
+static vec3_t tv_spawn[MAX_CLIENTS + 1];
+static qboolean tv_has_spawn[MAX_CLIENTS + 1];
+static struct {
+	int     at, node;
+	vec3_t  target;
+	qboolean ok;
+} tv_bot[MAX_CLIENTS + 1];
+
+// the side the enemy came in from this round, as op.side has them: -1
+// unknown, or a spawn no piece was recorded with
+static int op_side_now(edict_t *self)
+{
+	if (!self->client || !self->client->resp.team || !op.nsides)
+		return -1;
+	for (int c = 1; c <= game.maxclients && c <= MAX_CLIENTS; c++) {
+		edict_t *e = g_edicts + c;
+		if (!tv_has_spawn[c] || !e->inuse || !e->client || !e->client->resp.team || e->client->resp.team == self->client->resp.team)
+			continue;
+		for (int i = 0; i < op.nsides; i++)
+			if (Distance(tv_spawn[c], op.side[i]) < OP_SIDE_NEAR)
+				return i;
+	}
+	return -1;
+}
+
+/*
+ * What a bot knows of where the enemy is: what it saw, heard, or was shot
+ * from, and what its teammates saw and heard (called out: a second late),
+ * each enemy's last known place. A place it goes to and finds empty is
+ * cleared for the whole team. It is forgotten at the next LIGHTS, and
+ * after bot_know_forget seconds. The hunt goes by this, never by where
+ * the enemy really is; with nothing known, toward the spawns of the ones
+ * still alive.
+ *   bot_know_forget   seconds a place is believed (30)
+ *   bot_know_look     seconds a bot keeps looking toward one heard or
+ *                     lost from sight (4)
+ */
+#define KM_MAX          64
+#define KM_CALLOUT      (1 * HZ)
+#define KM_CLEAR_NEAR   350     // this near a place, in sight of it, and he is not there
+enum { KM_SEEN = 1, KM_HEARD, KM_HURT };
+static struct {
+	vec3_t  o;
+	int     at;             // level.framenum it was learnt, 0 never
+	byte    how;
+} km[KM_MAX + 1][KM_MAX + 1];  // [bot][enemy]
+static int km_round_at;
+static int km_clear[3][KM_MAX + 1];   // per team: places of him learnt up to here are gone
+
+static void km_note(edict_t *self, edict_t *e, int how, float err)
+{
+	int me = self - g_edicts, him = e - g_edicts;
+	if (me < 1 || me > KM_MAX || him < 1 || him > KM_MAX)
+		return;
+	VectorCopy(e->s.origin, km[me][him].o);
+	if (err > 0) {      // heard, not seen: about there
+		float a = random() * 2 * M_PI, r = err * sqrtf(random());
+		km[me][him].o[0] += cosf(a) * r;
+		km[me][him].o[1] += sinf(a) * r;
+	}
+	km[me][him].at = level.framenum;
+	km[me][him].how = how;
+}
+
+void BOTLIB_KnowSeen(edict_t *self, edict_t *e)
+{
+	km_note(self, e, KM_SEEN, 0);
+}
+
+void BOTLIB_KnowHurt(edict_t *self, edict_t *attacker)
+{
+	if (attacker && attacker->client && attacker != self && !OnSameTeam(self, attacker))
+		km_note(self, attacker, KM_HURT, 0.15f * Distance(self->s.origin, attacker->s.origin));
+}
+
+// the freshest place of him the bot knows, its own or called out; false none
+static qboolean km_where(edict_t *self, int him, vec3_t o, int *age, int *how)
+{
+	static cvar_t *forget;
+	if (!forget)
+		forget = gi.cvar("bot_know_forget", "30", 0);
+	int team = self->client ? self->client->resp.team : 0;
+	if (him < 1 || him > KM_MAX || team < 1 || team > 2)
+		return false;
+	int best_at = 0, me = self - g_edicts;
+	for (int c = 1; c <= game.maxclients && c <= KM_MAX; c++) {
+		edict_t *t = g_edicts + c;
+		if (!t->inuse || !t->client || t->client->resp.team != team)
+			continue;
+		int at = km[c][him].at;
+		if (!at || at <= km_round_at || at <= km_clear[team][him])
+			continue;
+		if (c != me && (!t->is_bot || level.framenum - at < KM_CALLOUT))
+			continue;   // a teammate's, once he has called it out
+		if (at > best_at) {
+			best_at = at;
+			VectorCopy(km[c][him].o, o);
+			if (how)
+				*how = km[c][him].how;
+		}
+	}
+	if (!best_at || level.framenum - best_at > forget->value * HZ)
+		return false;
+	if (age)
+		*age = level.framenum - best_at;
+	return true;
+}
+
+static qboolean km_enemy(edict_t *self, edict_t *e)
+{
+	return e != self && e->inuse && e->client && e->client->resp.team && e->solid != SOLID_NOT && e->health > 0 && !OnSameTeam(self, e);
+}
+
+// once a think: what it hears, and the places it finds empty
+void BOTLIB_KnowUpdate(edict_t *self)
+{
+	int me = self - g_edicts;
+	if (!teamplay->value || !team_round_going || me < 1 || me > KM_MAX || !self->client || self->health <= 0)
+		return;
+	vec3_t eyes = { self->s.origin[0], self->s.origin[1], self->s.origin[2] + self->viewheight };
+	for (int c = 1; c <= game.maxclients && c <= KM_MAX; c++) {
+		edict_t *e = g_edicts + c;
+		if (!km_enemy(self, e))
+			continue;
+		float d = Distance(self->s.origin, e->s.origin);
+		if (bot_audible(self, e, d) && !(km[me][c].at == level.framenum && km[me][c].how == KM_SEEN))
+			km_note(self, e, KM_HEARD, 32 + 0.1f * d);
+		vec3_t o;
+		int age;
+		if (km_where(self, c, o, &age, NULL) && age > 15 && Distance(o, self->s.origin) < KM_CLEAR_NEAR) {
+			vec3_t p = { o[0], o[1], o[2] + 16 };
+			trace_t tr = gi.trace(eyes, NULL, NULL, p, self, MASK_SOLID);
+			if (tr.fraction >= 1) {     // looked, and he is not there
+				km_clear[self->client->resp.team][c] = level.framenum;
+				if (getenv("DN_POS"))   // KNOW temporary
+					gi.dprintf("KNOWCLEAR %d c%d c%d age %d\n", (int)level.framenum, me, c, age);
+			}
+		}
+	}
+}
+
+// where to hunt: each living enemy's known place; with none known, the
+// spawns of the living (*guess). How many in out.
+static int km_targets(edict_t *self, vec3_t *out, int max, qboolean *guess)
+{
+	int n = 0;
+	*guess = false;
+	for (int c = 1; c <= game.maxclients && c <= KM_MAX && n < max; c++) {
+		edict_t *e = g_edicts + c;
+		if (km_enemy(self, e) && km_where(self, c, out[n], NULL, NULL))
+			n++;
+	}
+	if (n)
+		return n;
+	*guess = true;
+	for (int c = 1; c <= game.maxclients && c <= MAX_CLIENTS && n < max; c++) {
+		edict_t *e = g_edicts + c;
+		if (km_enemy(self, e) && tv_has_spawn[c])
+			VectorCopy(tv_spawn[c], out[n++]);
+	}
+	return n;
+}
+
+// the view toward the freshest place heard of or lost from sight lately
+static qboolean km_look(edict_t *self, vec3_t ang, float *w)
+{
+	float secs = gi.cvar("bot_know_look", "4", 0)->value;
+	int best_age = (int)(secs * HZ) + 1;
+	vec3_t best;
+	for (int c = 1; c <= game.maxclients && c <= KM_MAX; c++) {
+		edict_t *e = g_edicts + c;
+		vec3_t o;
+		int age, how;
+		if (km_enemy(self, e) && km_where(self, c, o, &age, &how) && age < best_age) {
+			best_age = age;
+			VectorCopy(o, best);
+		}
+	}
+	if (best_age > secs * HZ)
+		return false;
+	vec3_t eyes = { self->s.origin[0], self->s.origin[1], self->s.origin[2] + self->viewheight }, dir;
+	best[2] += 22;
+	VectorSubtract(best, eyes, dir);
+	if (VectorLength(dir) < 128)
+		return false;
+	vectoangles(dir, ang);
+	if (ang[PITCH] > 180)
+		ang[PITCH] -= 360;
+	*w = 0.8f * (1 - best_age / (secs * HZ));
+	return true;
+}
+
+// keep only the pieces recorded with the enemy on the side it is on now,
+// if any are, with the chance p; dist alongside (may be NULL)
+static int op_by_side(edict_t *self, int *list, float *dist, int n, float p)
+{
+	if (n < 2 || p <= 0 || (p < 1 && random() >= p))
+		return n;
+	const char *ab = getenv("DN_SIDE");    // A/B temporary: only this team chooses by side
+	if (ab && self->client && self->client->resp.team != atoi(ab))
+		return n;
+	int side = op_side_now(self);
+	if (side < 0)
+		return n;
+	int m = 0;
+	for (int c = 0; c < n; c++)
+		if (op.runs[list[c]].side == side)
+			m++;
+	if (!m)
+		return n;
+	m = 0;
+	for (int c = 0; c < n; c++)
+		if (op.runs[list[c]].side == side) {
+			if (dist)
+				dist[m] = dist[c];
+			list[m++] = list[c];
+		}
+	return m;
+}
+
+static int tv_nearest_node(const vec3_t o, float range)
+{
+	int best = INVALID;
+	float bd = range * range;
+	for (int i = 0; i < numnodes; i++) {
+		if (!nodes[i].inuse)
+			continue;
+		float dx = nodes[i].origin[0] - o[0], dy = nodes[i].origin[1] - o[1], dz = nodes[i].origin[2] - o[2];
+		if (fabsf(dz) > 64)
+			continue;
+		float d = dx * dx + dy * dy + dz * dz;
+		if (d < bd) {
+			bd = d;
+			best = i;
+		}
+	}
+	return best;
+}
+
+// a small binary heap of (dist, node)
+static int tv_heap_push(int *h, float *key, int n, int node, const float *dist)
+{
+	int i = n++;
+	h[i] = node;
+	key[i] = dist[node];
+	while (i > 0) {
+		int p = (i - 1) / 2;
+		if (key[p] <= key[i])
+			break;
+		int th = h[p]; h[p] = h[i]; h[i] = th;
+		float tk = key[p]; key[p] = key[i]; key[i] = tk;
+		i = p;
+	}
+	return n;
+}
+
+static int tv_heap_pop(int *h, float *key, int n, int *node, float *k)
+{
+	*node = h[0];
+	*k = key[0];
+	n--;
+	h[0] = h[n];
+	key[0] = key[n];
+	int i = 0;
+	for (;;) {
+		int l = 2 * i + 1, r = l + 1, m = i;
+		if (l < n && key[l] < key[m]) m = l;
+		if (r < n && key[r] < key[m]) m = r;
+		if (m == i)
+			break;
+		int th = h[m]; h[m] = h[i]; h[i] = th;
+		float tk = key[m]; key[m] = key[i]; key[i] = tk;
+		i = m;
+	}
+	return n;
+}
+
+static void tv_build(int team, unsigned alive)
+{
+	if (numnodes <= 0)
+		return;
+	if (tv_team[team].n != numnodes) {
+		free(tv_team[team].dist);
+		free(tv_team[team].parent);
+		tv_team[team].dist = malloc(sizeof(float) * numnodes);
+		tv_team[team].parent = malloc(sizeof(short) * numnodes);
+		tv_team[team].n = tv_team[team].dist && tv_team[team].parent ? numnodes : 0;
+		if (!tv_team[team].n)
+			return;
+	}
+	float *dist = tv_team[team].dist;
+	short *parent = tv_team[team].parent;
+	int edges = 0;
+	for (int i = 0; i < numnodes; i++) {
+		dist[i] = 1e9f;
+		parent[i] = INVALID;
+		edges += nodes[i].num_links;
+	}
+	int cap = edges + MAX_CLIENTS + 1;
+	int *h = malloc(sizeof(int) * cap);
+	float *key = malloc(sizeof(float) * cap);
+	if (!h || !key) {
+		free(h);
+		free(key);
+		return;
+	}
+	int hn = 0, sources = 0;
+	for (int c = 1; c <= game.maxclients && c <= MAX_CLIENTS; c++) {
+		if (!(alive & (1u << (c & 31))) || !tv_has_spawn[c])
+			continue;
+		int n = tv_nearest_node(tv_spawn[c], 256);
+		if (n == INVALID || dist[n] == 0)
+			continue;
+		dist[n] = 0;
+		hn = tv_heap_push(h, key, hn, n, dist);
+		sources++;
+	}
+	while (hn > 0) {
+		int u;
+		float k;
+		hn = tv_heap_pop(h, key, hn, &u, &k);
+		if (k > dist[u])
+			continue;
+		for (int l = 0; l < nodes[u].num_links; l++) {
+			int v = nodes[u].links[l].targetNode;
+			if (v < 0 || v >= numnodes || !nodes[v].inuse)
+				continue;
+			float nd = dist[u] + Distance(nodes[u].origin, nodes[v].origin);
+			if (nd < dist[v] && hn < cap) {
+				dist[v] = nd;
+				parent[v] = u;
+				hn = tv_heap_push(h, key, hn, v, dist);
+			}
+		}
+	}
+	free(h);
+	free(key);
+	tv_team[team].alive = alive;
+	tv_team[team].built_at = level.framenum;
+	if (getenv("DN_POS"))   // THREAT temporary
+		gi.dprintf("THREATBUILD %d team %d sources %d\n", (int)level.framenum, team, sources);
+}
+
+// once a frame: spawns taken at LIGHTS, the ways rebuilt as a team loses men
+// (called from every bot's think, BOTLIB_ThreatUpdate)
+static void tv_update(void)
+{
+	static int last_frame = -1;
+	if (last_frame == level.framenum || !teamplay->value)
+		return;
+	last_frame = level.framenum;
+	if (lights_camera_action > 0) {
+		if (tv_lca_frame < 0) {
+			tv_lca_frame = level.framenum;
+			memset(tv_has_spawn, 0, sizeof(tv_has_spawn));
+			km_round_at = level.framenum;     // the knowledge memory below: a new round
+			memset(km_clear, 0, sizeof(km_clear));
+			memset(km, 0, sizeof(km));        // (frame numbers start over with a map)
+		}
+		// each man where he first stands alive in the countdown (the
+		// respawns land a frame or more after it starts)
+		qboolean got = false;
+		for (int c = 1; c <= game.maxclients && c <= MAX_CLIENTS; c++) {
+			edict_t *e = g_edicts + c;
+			if (!tv_has_spawn[c] && e->inuse && e->client && e->client->resp.team && e->solid != SOLID_NOT && e->health > 0 && e->deadflag == DEAD_NO   /* SOLID_TRIGGER in the countdown */) {
+				tv_has_spawn[c] = true;
+				VectorCopy(e->s.origin, tv_spawn[c]);
+				got = true;
+			}
+		}
+		if (got)
+			tv_team[TEAM1].alive = tv_team[TEAM2].alive = ~0u;     // build again
+	} else if (lights_camera_action <= 0)
+		tv_lca_frame = -1;
+	for (int t = TEAM1; t <= TEAM2; t++) {
+		unsigned alive = 0;
+		for (int c = 1; c <= game.maxclients && c <= MAX_CLIENTS; c++) {
+			edict_t *e = g_edicts + c;
+			if (e->inuse && e->client && e->client->resp.team == t && e->solid != SOLID_NOT && e->health > 0 && tv_has_spawn[c])
+				alive |= 1u << (c & 31);
+		}
+		if (alive && alive != tv_team[t].alive)
+			tv_build(t, alive);
+	}
+}
+
+void BOTLIB_ThreatUpdate(void) { tv_update(); }
+
+// the view to where the enemy comes from; *w its weight
+static qboolean tv_view(edict_t *self, vec3_t ang, float *w)
+{
+	float base = gi.cvar("bot_spawnlook", "0.6", 0)->value;
+	int me = self - g_edicts;
+	tv_update();    // (before the checks: the spawns are taken in the countdown)
+	const char *ab = getenv("DN_TV");      // A/B temporary: only this team looks along the enemy's way
+	if (ab && self->client && self->client->resp.team != atoi(ab))
+		return false;
+	if (base <= 0 || !teamplay->value || me < 1 || me > MAX_CLIENTS || !self->client || !team_round_going)
+		return false;
+	int myteam = self->client->resp.team, enemy = myteam == TEAM1 ? TEAM2 : myteam == TEAM2 ? TEAM1 : 0;
+	if (!enemy)
+		return false;
+	if (tv_team[enemy].n != numnodes || !tv_team[enemy].dist)
+		return false;
+	vec3_t eyes = { self->s.origin[0], self->s.origin[1], self->s.origin[2] + self->viewheight };
+	if (level.framenum - tv_bot[me].at >= 5 || tv_bot[me].at > level.framenum) {
+		tv_bot[me].at = level.framenum;
+		tv_bot[me].ok = false;
+		int n = tv_nearest_node(self->s.origin, 192);
+		tv_bot[me].node = n;
+		if (n != INVALID && tv_team[enemy].dist[n] < 1e8f && gi.cvar("bot_spawnlook_sight", "1", 0)->value > 0 &&
+			(!getenv("DN_TVS") || atoi(getenv("DN_TVS")) == myteam)) {    // (DN_TVS: A/B temporary)
+			// where he first comes into its sight: of the places in view
+			// he reaches before he reaches it, the one he reaches soonest.
+			// Along his way to here (below) a bot on a roof watched the
+			// stairs behind it while he shot at it from the street
+			static struct { float d; int i; } c[8192];
+			int nc = 0;
+			float mine = tv_team[enemy].dist[n];
+			for (int i = 0; i < numnodes && nc < 8192; i++) {
+				float di = tv_team[enemy].dist[i];
+				if (di >= mine || di >= 1e8f || !nodes[i].inuse)
+					continue;
+				vec3_t p = { nodes[i].origin[0], nodes[i].origin[1], nodes[i].origin[2] + 22 };
+				float dd = Distance(p, eyes);
+				if (dd < 192 || dd > 2500 || !gi.inPVS(eyes, p))
+					continue;
+				c[nc].d = di;
+				c[nc].i = i;
+				nc++;
+			}
+			// the soonest first: a few passes of selection (traces stop at the first seen)
+			for (int tries = 0; tries < 40 && nc > 0 && !tv_bot[me].ok; tries++) {
+				int b = 0;
+				for (int j = 1; j < nc; j++)
+					if (c[j].d < c[b].d)
+						b = j;
+				int v = c[b].i;
+				c[b] = c[--nc];
+				vec3_t p = { nodes[v].origin[0], nodes[v].origin[1], nodes[v].origin[2] + 22 };
+				trace_t tr = gi.trace(eyes, NULL, NULL, p, self, MASK_SOLID);
+				if (tr.fraction >= 1) {
+					VectorCopy(p, tv_bot[me].target);
+					tv_bot[me].ok = true;
+				}
+			}
+		}
+		if (!tv_bot[me].ok && n != INVALID && tv_team[enemy].dist[n] < 1e8f) {
+			// along his way to here, back toward his spawn: the farthest
+			// point still in sight (not the ones at our feet)
+			int seen = INVALID, k = 0, misses = 0;
+			for (int v = tv_team[enemy].parent[n]; v != INVALID && k < TV_MAXCHAIN; v = tv_team[enemy].parent[v], k++) {
+				vec3_t p = { nodes[v].origin[0], nodes[v].origin[1], nodes[v].origin[2] + 22 };
+				if (Distance(p, eyes) < 128)
+					continue;
+				trace_t tr = gi.trace(eyes, NULL, NULL, p, self, MASK_SOLID);
+				if (tr.fraction >= 1) {
+					seen = v;
+					misses = 0;
+				} else if (seen != INVALID && ++misses >= 2)
+					break;  // round the corner
+			}
+			if (seen != INVALID) {
+				VectorSet(tv_bot[me].target, nodes[seen].origin[0], nodes[seen].origin[1], nodes[seen].origin[2] + 22);
+				tv_bot[me].ok = true;
+			}
+		}
+	}
+	if (!tv_bot[me].ok)
+		return false;
+	vec3_t d;
+	VectorSubtract(tv_bot[me].target, eyes, d);
+	vectoangles(d, ang);
+	if (ang[PITCH] > 180)
+		ang[PITCH] -= 360;
+	float fade = gi.cvar("bot_spawnlook_fade", "45", 0)->value;
+	float secs = (float)current_round_length / HZ;
+	float f = fade > 0 ? 1 - secs / fade : 1;
+	*w = base * (f < 0.25f ? 0.25f : f > 1 ? 1 : f);
+	return true;
+}
+
+// a view turned part way to the enemy's way in: unit vectors mixed by w
+static void tv_mix(vec3_t ang, const vec3_t threat, float w)
+{
+	vec3_t a, b, m;
+	AngleVectors(ang, a, NULL, NULL);
+	AngleVectors(threat, b, NULL, NULL);
+	for (int i = 0; i < 3; i++)
+		m[i] = a[i] * (1 - w) + b[i] * w;
+	if (VectorLength(m) < 1e-3f)
+		VectorCopy(b, m);
+	vectoangles(m, ang);
+	if (ang[PITCH] > 180)
+		ang[PITCH] -= 360;
 }
 
 void BOTLIB_LookField(edict_t *self, bot_input_t *bi, usercmd_t *ucmd)
@@ -851,10 +1660,26 @@ void BOTLIB_LookField(edict_t *self, bot_input_t *bi, usercmd_t *ucmd)
 		bot_lookfield = gi.cvar("bot_lookfield", "1", 0);
 	if (me < 1 || me > MAX_CLIENTS || !lf || bot_lookfield->value <= 0 || self->bot.see_enemies)
 		return;
-	vec3_t ang;
+	vec3_t ang, threat;
+	float tw = 0;
 	qboolean heard = op_heard(self, ang);
-	if (!heard && !lf_view(self->s.origin, lf_oct(self->velocity[0], self->velocity[1]), ang))
-		return;
+	if (!heard) {
+		qboolean field = lf_view(self->s.origin, lf_oct(self->velocity[0], self->velocity[1]), op_side_now(self), ang);
+		qboolean way = tv_view(self, threat, &tw);
+		if (field && way)
+			tv_mix(ang, threat, tw);
+		else if (way)
+			VectorCopy(threat, ang);
+		vec3_t known;
+		float kw;
+		if (km_look(self, known, &kw)) {
+			if (field || way)
+				tv_mix(ang, known, kw);
+			else
+				VectorCopy(known, ang);
+		} else if (!field && !way)
+			return;
+	}
 	// from the view it had: the bot library's own may have jumped
 	float yaw = bi->viewangles[YAW], pitch = bi->viewangles[PITCH];
 	if (lf_bot[me].at == level.framenum) {
@@ -873,9 +1698,12 @@ void BOTLIB_LookField(edict_t *self, bot_input_t *bi, usercmd_t *ucmd)
 		dy = dp = 0;
 	else
 		lf_bot[me].turning = fabsf(dy) > 4 || fabsf(dp) > 4;
-	dy *= heard ? 0.5f : bot_lookfield->value * 0.5f;
+	// (to steps it hears: round at once, as a player turns to them - the
+	// turn limit after shapes it; the field's view, half the way a frame)
+	float ycap = heard ? 90 : 30;
+	dy *= heard ? 0.8f : bot_lookfield->value * 0.5f;
 	dp *= 0.5f;
-	dy = dy > 30 ? 30 : dy < -30 ? -30 : dy;
+	dy = dy > ycap ? ycap : dy < -ycap ? -ycap : dy;
 	dp = dp > 10 ? 10 : dp < -10 ? -10 : dp;
 	float new_yaw = anglemod(yaw + dy), new_pitch = pitch + dp;
 
@@ -919,6 +1747,8 @@ void BOTLIB_LookField(edict_t *self, bot_input_t *bi, usercmd_t *ucmd)
 static float op_raw(op_run_t *r)
 {
 	int dj = 0, jumps = 0, run = 0, best = 0;
+	float top = -1e9f;
+	r->hurt = 0;
 	for (int k = 1; k < r->n; k++) {
 		const op_frame_t *a = &r->f[k - 1], *b = &r->f[k];
 		float sp = sqrtf((float)(b->o[0] - a->o[0]) * (b->o[0] - a->o[0]) + (float)(b->o[1] - a->o[1]) * (b->o[1] - a->o[1])) * 10;
@@ -927,6 +1757,15 @@ static float op_raw(op_run_t *r)
 			best = run;
 		if ((a->flags & OPF_GROUND) && !(b->flags & OPF_GROUND) && b->o[2] > a->o[2])
 			jumps++;
+		// down from over 180 units above where it lands: some 540 u/s by
+		// the landing, where falling damage starts (188 of free fall)
+		if (!(b->flags & OPF_GROUND))
+			top = max(top, max((float)a->o[2], (float)b->o[2]));
+		else if (!(a->flags & OPF_GROUND)) {
+			if (top - b->o[2] > 180)
+				r->hurt = 1;
+			top = -1e9f;
+		}
 		if (k >= 2 && !(a->flags & OPF_GROUND) && !(b->flags & OPF_GROUND)) {
 			float rt = (a->o[2] - r->f[k - 2].o[2]) * 10, rk = (b->o[2] - a->o[2]) * 10;
 			if (rk - rt >= 150 && rt <= 180 && rt >= -100)
@@ -946,8 +1785,32 @@ static int op_cmp_float(const void *a, const void *b)
 	return x < y ? -1 : x > y;
 }
 
+// where a piece's first climb takes off: on the ground, then in the air
+// till a landing more than 48 over the takeoff (no single jump does it)
+static void op_tag_climbs(void)
+{
+	int n = 0;
+	for (int i = 0; i < op.count; i++) {
+		op_run_t *r = &op.runs[i];
+		r->climb_t = -1;
+		for (int k = 0; k + 1 < r->n && r->climb_t < 0; k++) {
+			if (!(r->f[k].flags & OPF_GROUND) || (r->f[k + 1].flags & OPF_GROUND))
+				continue;
+			int j = k + 1;
+			while (j < r->n && !(r->f[j].flags & OPF_GROUND) && j - k < 25)
+				j++;
+			if (j < r->n && (r->f[j].flags & OPF_GROUND) && r->f[j].o[2] - r->f[k].o[2] > 48)
+				r->climb_t = k;
+			k = j - 1;
+		}
+		n += r->climb_t >= 0;
+	}
+	gi.dprintf("op climbs: %d of %d pieces climb\n", n, op.count);
+}
+
 static void op_rate_all(void)
 {
+	op_tag_climbs();
 	if (op.count <= 0)
 		return;
 	float *raw = malloc(sizeof(float) * op.count), *sorted = malloc(sizeof(float) * op.count);
@@ -1031,8 +1894,16 @@ float BOTLIB_PathSkillCap(edict_t *self)
 }
 
 // may this bot take up the piece, at its skill
+// - and not one with a fall that hurts: players take those drops seldom
+// (a damaging fall survived 0.067 a minute each, 64 gangsta demos), the
+// bots replaying them four times as often (0.285, 11 Dec 2026)
 static qboolean op_allowed(edict_t *self, int i)
 {
+	static cvar_t *safe;
+	if (!safe)
+		safe = gi.cvar("bot_fallsafe", "1", 0);
+	if (op.runs[i].hurt && safe->value > 0)
+		return false;
 	return op.runs[i].diff <= BOTLIB_PathSkillCap(self);
 }
 
@@ -1110,7 +1981,8 @@ static int op_by_skill(edict_t *self, int *list, float *dist, int n)
 	}
 	if (hi - lo < 0.05f)
 		return n;
-	float mid = (lo + hi) / 2;
+	// the harder half; from skill 9 the hardest third
+	float mid = lo + (hi - lo) * (BOTLIB_SkillLevel(self) >= 9 ? 0.66f : 0.5f);
 	int m = 0;
 	for (int c = 0; c < n; c++)
 		if (op.runs[list[c]].diff >= mid) {
@@ -1119,6 +1991,195 @@ static int op_by_skill(edict_t *self, int *list, float *dist, int n)
 			list[m++] = list[c];
 		}
 	return m;
+}
+
+/*
+ * Roles. In a round's first seconds players split up: rushers go at the
+ * enemy as fast as they can, a holder goes to where he expects the enemy's
+ * rushers and waits, a sniper takes high ground or a long view and stays
+ * back; in 4 v 4 mostly three rushing the same way, or two and a holder.
+ * After 10 s or so few are left, and the rest converge on where the enemy
+ * is known to be (the knowledge memory: what teammates saw and heard).
+ * Each opening is rated by what its player did: a sniper rifle, or how
+ * fast he gained on the enemy's spawn along the nav graph over the first
+ * 10 s from LIGHTS (the countdown is walked) (bot_role_rush, 150 u/s: a rusher; 78% of the non-snipers' openings). Each team gets a
+ * mix at LIGHTS: snipers are who carry the rifle; of the rest, one holds
+ * with the chance bot_role_hold (0.5), the others rush - the same way
+ * as the first of them. The roles count for bot_role_time (12 s) of
+ * the round.
+ */
+static float *role_dist[OP_SIDES];
+
+static void role_dijkstra(const vec3_t src, float *dist)
+{
+	int edges = 0;
+	for (int i = 0; i < numnodes; i++) {
+		dist[i] = 1e9f;
+		edges += nodes[i].num_links;
+	}
+	int n0 = tv_nearest_node(src, 256);
+	if (n0 == INVALID)
+		return;
+	int cap = edges + 2;
+	int *h = malloc(sizeof(int) * cap);
+	float *key = malloc(sizeof(float) * cap);
+	if (!h || !key) {
+		free(h);
+		free(key);
+		return;
+	}
+	int hn = 0;
+	dist[n0] = 0;
+	hn = tv_heap_push(h, key, hn, n0, dist);
+	while (hn > 0) {
+		int u;
+		float k;
+		hn = tv_heap_pop(h, key, hn, &u, &k);
+		if (k > dist[u])
+			continue;
+		for (int l = 0; l < nodes[u].num_links; l++) {
+			int v = nodes[u].links[l].targetNode;
+			if (v < 0 || v >= numnodes || !nodes[v].inuse)
+				continue;
+			float nd = dist[u] + Distance(nodes[u].origin, nodes[v].origin);
+			if (nd < dist[v] && hn < cap) {
+				dist[v] = nd;
+				hn = tv_heap_push(h, key, hn, v, dist);
+			}
+		}
+	}
+	free(h);
+	free(key);
+}
+
+static float role_d(int side, const op_frame_t *f)
+{
+	vec3_t o;
+	VectorSet(o, f->o[0], f->o[1], f->o[2]);
+	int n = tv_nearest_node(o, 256);
+	return n == INVALID ? -1 : role_dist[side][n];
+}
+
+static void op_rate_roles(void)
+{
+	if (numnodes <= 0)
+		return;
+	for (int i = 0; i < op.nsides; i++) {
+		free(role_dist[i]);
+		role_dist[i] = malloc(sizeof(float) * numnodes);
+		if (role_dist[i])
+			role_dijkstra(op.side[i], role_dist[i]);
+	}
+	float rush = gi.cvar("bot_role_rush", "150", 0)->value;
+	int count[4] = { 0 }, hist[8] = { 0 }, why[3] = { 0 };
+	for (int i = 0; i < op.nopen; i++) {
+		op_run_t *r = &op.runs[i];
+		r->role = OPR_NONE;
+		if (r->wc == 1)
+			r->role = OPR_SNIPE;
+		else if (!(r->side >= 0 && r->side < op.nsides && role_dist[(int)r->side]))
+			why[0]++;
+		else if (r->n <= 20)
+			why[1]++;
+		else {
+			int a = 0, b = min(100, r->n - 1);
+			float da = role_d(r->side, &r->f[a]), db = role_d(r->side, &r->f[b]);
+			if (da >= 0 && db >= 0 && da < 1e8f && db < 1e8f) {
+				float rate = (da - db) / ((b - a) / 10.0f);
+				r->role = rate >= rush ? OPR_RUSH : OPR_HOLD;
+				hist[Q_clip((int)(rate / 50) + 2, 0, 7)]++;
+			} else
+				why[2]++;
+		}
+		count[r->role]++;
+	}
+	gi.dprintf("op roles: %d rush, %d hold, %d sniper, %d unknown; gain on the enemy spawn (u/s) <-50:%d <0:%d <50:%d <100:%d <150:%d <200:%d <250:%d more:%d; unknown: no side %d, short %d, off the graph %d (sides %d)\n",
+		count[OPR_RUSH], count[OPR_HOLD], count[OPR_SNIPE], count[OPR_NONE], hist[0], hist[1], hist[2], hist[3], hist[4], hist[5], hist[6], hist[7], why[0], why[1], why[2], op.nsides);
+}
+
+// the team's mix this round: who holds, and where its rushers go
+static struct {
+	int     t0;
+	int     holders;        // still to be given out
+	vec3_t  rush_end;
+	qboolean has_rush_end;
+} role_team[3];
+
+static int op_role_pick(edict_t *self, int me, int t0)
+{
+	int team = self->client ? self->client->resp.team : 0;
+	if (team < 1 || team > 2)
+		return OPR_NONE;
+	if (role_team[team].t0 != t0) {
+		role_team[team].t0 = t0;
+		role_team[team].holders = random() < gi.cvar("bot_role_hold", "0.5", 0)->value ? 1 : 0;
+		role_team[team].has_rush_end = false;
+	}
+	if (op_wclass(self) == 1)
+		return OPR_SNIPE;
+	if (role_team[team].holders > 0) {
+		role_team[team].holders--;
+		return OPR_HOLD;
+	}
+	return OPR_RUSH;
+}
+
+// its role, while roles count (the round's first bot_role_time seconds)
+static int op_role(edict_t *self)
+{
+	int me = self - g_edicts;
+	if (me < 1 || me > MAX_CLIENTS || !op_bot[me].role)
+		return OPR_NONE;
+	if (gi.cvar("bot_roles", "1", 0)->value <= 0)
+		return OPR_NONE;
+	if (current_round_length > gi.cvar("bot_role_time", "12", 0)->value * HZ)
+		return OPR_NONE;
+	if (op_bot[me].role_switch_at && level.framenum >= op_bot[me].role_switch_at) {
+		op_bot[me].role = op_bot[me].role == OPR_RUSH ? OPR_HOLD : OPR_RUSH;
+		op_bot[me].role_switch_at = 0;
+		if (getenv("DN_OP"))    // ROLE temporary
+			gi.dprintf("ROLESWITCH %d c%d to %d\n", (int)level.framenum, me, op_bot[me].role);
+	}
+	return op_bot[me].role;
+}
+
+// the openings of its role, and a rusher after the first goes his way
+static int op_by_role(edict_t *self, int me, int *list, int n, int role)
+{
+	if (n < 2 || role == OPR_NONE || gi.cvar("bot_roles", "1", 0)->value <= 0)
+		return n;
+	int m = 0;
+	for (int c = 0; c < n; c++)
+		if (op.runs[list[c]].role == role || (role == OPR_RUSH && op.runs[list[c]].role == OPR_NONE))
+			m++;
+	if (m) {
+		m = 0;
+		for (int c = 0; c < n; c++)
+			if (op.runs[list[c]].role == role || (role == OPR_RUSH && op.runs[list[c]].role == OPR_NONE))
+				list[m++] = list[c];
+		n = m;
+	}
+	int team = self->client->resp.team;
+	if (role == OPR_RUSH && team >= 1 && team <= 2 && role_team[team].has_rush_end && n > 1) {
+		// the nearer half to where the first rusher's ends
+		static float d[OP_MAX_RUNS];
+		float lo = 1e9f, hi = 0;
+		for (int c = 0; c < n; c++) {
+			const op_run_t *r = &op.runs[list[c]];
+			vec3_t e;
+			VectorSet(e, r->f[r->n - 1].o[0], r->f[r->n - 1].o[1], r->f[r->n - 1].o[2]);
+			d[c] = Distance(e, role_team[team].rush_end);
+			lo = min(lo, d[c]);
+			hi = max(hi, d[c]);
+		}
+		float cut = (lo + hi) / 2;
+		m = 0;
+		for (int c = 0; c < n; c++)
+			if (d[c] <= cut)
+				list[m++] = list[c];
+		n = m ? m : n;
+	}
+	return n;
 }
 
 static void OP_LoadAll(void)
@@ -1134,6 +2195,7 @@ static void OP_LoadAll(void)
 	Q_snprintf(dir, sizeof(dir), "./%s/%s/nav", *game->string ? game->string : "action", botdir->string);
 	FL_Load(dir);
 	op_rate_all();
+	op_rate_roles();
 	FG_Load(dir);
 	LF_Build();
 }
@@ -1158,6 +2220,66 @@ static void pl_end(edict_t *self, int me, const char *why);
 // bot plays on through a sighting like that, for up to "bot_keepmax" (1.5 s)
 // at 10 (none at 5); below, it lets go at once, as before. The bots let go
 // of 40% of their pieces on a sighting, most a quarter of the way in
+/*
+ * Walking off a ledge with a drop under it that hurts (over 180 units:
+ * some 540 u/s by the landing): the replayed piece's way, not the bot's -
+ * the player went round, or jumped, or was shot down (players survive a
+ * damaging fall 0.067 times a minute, the bots replaying them did 0.24,
+ * 11 Dec 2026: most at a piece's seam, the fall in neither piece). Not
+ * when the piece jumps there: a gap jumped is no fall.
+ */
+static qboolean op_ledge(edict_t *self, const op_run_t *r, int t)
+{
+	static cvar_t *safe;
+	if (!safe)
+		safe = gi.cvar("bot_fallsafe", "1", 0);
+	if (safe->value <= 0 || !self->groundentity)
+		return false;
+	float hv = sqrtf(self->velocity[0] * self->velocity[0] + self->velocity[1] * self->velocity[1]);
+	if (hv < 80)
+		return false;
+	for (int j = t; j <= t + 3 && j + 1 < r->n; j++)
+		if (!(r->f[j + 1].flags & OPF_GROUND) && r->f[j + 1].o[2] > r->f[j].o[2])
+			return false;   // his jump
+	vec3_t ahead, down;
+	VectorCopy(self->s.origin, ahead);
+	ahead[0] += self->velocity[0] * 0.15f;
+	ahead[1] += self->velocity[1] * 0.15f;
+	trace_t tr = gi.trace(self->s.origin, self->mins, self->maxs, ahead, self, MASK_PLAYERSOLID);
+	if (tr.fraction < 1)
+		return false;       // a wall first
+	VectorCopy(ahead, down);
+	down[2] -= 190;
+	tr = gi.trace(ahead, self->mins, self->maxs, down, self, MASK_PLAYERSOLID | CONTENTS_WATER | CONTENTS_SLIME | CONTENTS_LAVA);
+	return tr.fraction == 1 && !tr.startsolid;
+}
+
+/*
+ * Running the opening on through a sighting, firing as it goes - but not
+ * the magazine out: past bot_openmag (0.5) of it spent, it holds the rest
+ * for where the run ends and the fight is
+ */
+qboolean BOTLIB_OpenFireHold(edict_t *self)
+{
+	int me = self - g_edicts;
+	if (me < 1 || me > MAX_CLIENTS || !self->bot.see_enemies || !op_bot[me].commit || op_bot[me].run < 0 || op_bot[me].run >= op.nopen ||
+		!BOTLIB_OpeningActive(self) || !self->client->weapon)
+		return false;
+	gclient_t *cl = self->client;
+	int rds, max;
+	switch (cl->weapon->typeNum) {
+	case M4_NUM: rds = cl->m4_rds; max = cl->m4_max; break;
+	case MP5_NUM: rds = cl->mp5_rds; max = cl->mp5_max; break;
+	case MK23_NUM: rds = cl->mk23_rds; max = cl->mk23_max; break;
+	case DUAL_NUM: rds = cl->dual_rds; max = cl->dual_max; break;
+	case M3_NUM: rds = cl->shot_rds; max = cl->shot_max; break;
+	case HC_NUM: rds = cl->cannon_rds; max = cl->cannon_max; break;
+	case SNIPER_NUM: rds = cl->sniper_rds; max = cl->sniper_max; break;
+	default: return false;
+	}
+	return max > 0 && rds <= max * (1 - gi.cvar("bot_openmag", "0.5", 0)->value);
+}
+
 static qboolean op_play_on(edict_t *self, int me, const op_run_t *r, int t)
 {
 	if (self->health < op_bot[me].hp)
@@ -1167,8 +2289,44 @@ static qboolean op_play_on(edict_t *self, int me, const op_run_t *r, int t)
 		op_bot[me].seen_at = 0;
 		return true;
 	}
-	if (!op_bot[me].seen_at)
+	if (!op_bot[me].seen_at) {
 		op_bot[me].seen_at = level.framenum;
+		op_bot[me].commit = random() < gi.cvar("bot_opencommit", "0.7", 0)->value;
+	}
+	// the round's opening, the way it chose at LIGHTS: run on to its end
+	// through a sighting, firing as it goes, with the chance
+	// bot_opencommit (0.7) a sighting - or stop short and fight him - but
+	// not when just hit, or with him on it (bot_keepnear, 384)
+	if (op_bot[me].run >= 0 && op_bot[me].run < op.nopen && op_bot[me].commit && level.framenum - op_bot[me].hurt_at >= HZ &&
+		!(self->enemy && self->enemy->inuse && Distance(self->s.origin, self->enemy->s.origin) < gi.cvar("bot_keepnear", "384", 0)->value))
+		return true;
+	// a climb just ahead or under way (a double jump up onto a box or a
+	// roof): finished first, the aim on him meanwhile - 26 of the 54
+	// climbing pieces let go before their climb were let go at a sighting,
+	// mostly by the rifles' crouch just below, and the bots climbed half
+	// as often as the players. Not when just hit, or with him close.
+	if (r->climb_t >= 0 && t >= r->climb_t - 15 && t <= r->climb_t + 25 && gi.cvar("bot_climbkeep", "1", 0)->value > 0 &&
+		level.framenum - op_bot[me].hurt_at >= HZ && !(self->enemy && self->enemy->inuse && Distance(self->s.origin, self->enemy->s.origin) < 256))
+		return true;
+	// an M4 or MP5: down and fight, as players do with one - played on, the
+	// bots hopped through the players' openings with a man in sight
+	// (botlib_ai.c crouches them and holds the fire in the air). Let go on
+	// the way down: a hop chain jumps again the moment it lands, inside
+	// the frame, so the bot is never seen on the ground
+	int tn = self->client && self->client->weapon ? self->client->weapon->typeNum : 0;
+	if ((tn == M4_NUM || tn == MP5_NUM) && gi.cvar("bot_riflecrouch", "1", 0)->value > 0) {
+		if (self->groundentity)
+			return false;
+		// on the way down - but only onto a floor just under it: let go
+		// over a gap between roofs, it fell in, hurt (most of the bots'
+		// damaging falls, 11 Dec 2026); there the piece flies it over
+		if (self->velocity[2] < 0) {
+			vec3_t down = { self->s.origin[0], self->s.origin[1], self->s.origin[2] - 64 };
+			trace_t tr = gi.trace(self->s.origin, self->mins, self->maxs, down, self, MASK_PLAYERSOLID);
+			if (tr.fraction < 1)
+				return false;
+		}
+	}
 	if (!self->groundentity)
 		return true;            // in the air: the jump is finished
 	for (int j = max(t, 0); j <= t + 3 && j < r->n; j++)
@@ -1194,10 +2352,93 @@ static qboolean op_play_on(edict_t *self, int me, const op_run_t *r, int t)
 	return true;
 }
 
+static void op_let_go(edict_t *self, int me, const char *why);
+
+// Off the track near its climb: the climb handed to the nav graph - the
+// path to where the player landed goes by the players' jump link there,
+// and the move code plans that jump (a bot off the player's line cannot
+// replay his jump, but the planner finds one from where it is). The
+// pieces wait meanwhile.
+static void op_climb_handoff(edict_t *self, int me, const op_run_t *r, int t)
+{
+	if (r->climb_t < 0 || t < r->climb_t - 15 || t > r->climb_t + 3 || gi.cvar("bot_climbhand", "1", 0)->value <= 0)
+		return;
+	int j = r->climb_t + 1;
+	while (j < r->n && !(r->f[j].flags & OPF_GROUND))
+		j++;
+	if (j >= r->n)
+		return;
+	vec3_t land;
+	op_origin(&r->f[j], land);
+	int node = tv_nearest_node(land, 96);
+	if (node == INVALID || !BOTLIB_CanGotoNode(self, node, false))
+		return;
+	self->bot.goal_node = node;
+	self->bot.state = BOT_MOVE_STATE_MOVE;
+	op_bot[me].retry_at = level.framenum + 3 * HZ;
+	if (getenv("DN_OP"))    // CLIMB temporary
+		gi.dprintf("CLIMBHAND %d c%d node %d land %.0f %.0f %.0f from z %.0f\n", (int)level.framenum, me, node, land[0], land[1], land[2], self->s.origin[2]);
+}
+
+/*
+ * Hard jumps chained: players who take one of the map's hardest jumps
+ * often go on into the next (a route over the roofs is jump after jump).
+ * A bot that has just made one - a learned jump rated bot_hardchain_diff
+ * (0.8) or harder, or a piece of that rating with a double jump played
+ * past its climb - keeps, with the chance bot_hardchain (0.6), only the
+ * pieces with a double jump rated 0.6 and up for its next choice, for
+ * bot_hardchain_time (4 s); every hard one made starts the time again,
+ * so a chain keeps going while there is a next one to take
+ */
+static int hard_at[MAX_CLIENTS + 1];
+
+void BOTLIB_NoteHardJump(edict_t *self)
+{
+	int me = self - g_edicts;
+	if (me >= 1 && me <= MAX_CLIENTS)
+		hard_at[me] = level.framenum;
+}
+
+static int op_by_chain(edict_t *self, int me, int *list, float *dist, int n)
+{
+	float p = gi.cvar("bot_hardchain", "0.6", 0)->value;
+	if (n < 2 || p <= 0 || !hard_at[me] || level.framenum - hard_at[me] > gi.cvar("bot_hardchain_time", "4", 0)->value * HZ ||
+		level.framenum < hard_at[me])
+		return n;
+	if (op_bot[me].chain_roll != hard_at[me]) {
+		op_bot[me].chain_roll = hard_at[me];     // one roll per jump made
+		op_bot[me].chain_on = random() < p;
+	}
+	if (!op_bot[me].chain_on)
+		return n;
+	int m = 0;
+	for (int c = 0; c < n; c++)
+		if (op.runs[list[c]].dj > 0 && op.runs[list[c]].diff >= 0.6f) {
+			if (dist)
+				dist[m] = dist[c];
+			list[m++] = list[c];
+		}
+	if (!m)
+		return n;
+	if (getenv("DN_OP"))    // CHAIN temporary
+		gi.dprintf("CHAIN %d c%d %d of %d\n", (int)level.framenum, me, m, n);
+	return m;
+}
+
 static void op_let_go(edict_t *self, int me, const char *why)
 {
+	{
+		const op_run_t *r = &op.runs[op_bot[me].run];
+		int t = op_time(op_bot[me].t0);
+		if (strcmp(why, "nolaunch") && r->dj > 0 && r->diff >= gi.cvar("bot_hardchain_diff", "0.8", 0)->value &&
+			(r->climb_t >= 0 ? t > r->climb_t + 5 : t > r->n / 2) && IS_ALIVE(self)) {
+			BOTLIB_NoteHardJump(self);
+			if (getenv("DN_OP"))    // CHAIN temporary
+				gi.dprintf("HARDMADE %d c%d diff %.2f\n", (int)level.framenum, me, r->diff);
+		}
+	}
 	if (getenv("DN_OP"))    // OP temporary
-		gi.dprintf("OPEND %d c%d run %d t %d of %d why %s flow %d\n", (int)level.framenum, me, op_bot[me].run, op_time(op_bot[me].t0), op.runs[op_bot[me].run].n, why, op_bot[me].run >= op.nopen);
+		gi.dprintf("OPEND %d c%d run %d t %d of %d why %s flow %d climb %d\n", (int)level.framenum, me, op_bot[me].run, op_time(op_bot[me].t0), op.runs[op_bot[me].run].n, why, op_bot[me].run >= op.nopen, op.runs[op_bot[me].run].climb_t);
 	qboolean was_flow = op_bot[me].run >= op.nopen;
 	if (!strcmp(why, "nolaunch")) {
 		// none from here again for a while: a bot stood on a start took its
@@ -1208,7 +2449,7 @@ static void op_let_go(edict_t *self, int me, const char *why)
 	}
 	pl_end(self, me, why);
 	op_bot[me].run = -1;
-	op_bot[me].lost = 0;
+	op_bot[me].lost = op_bot[me].resync = 0;
 	// players' movement first: the next piece at once (the bot library's
 	// paths are only for where there is none)
 	op_bot[me].retry_at = level.framenum + (was_flow ? 1 : FL_RETRY * HZ / 10);
@@ -1234,6 +2475,15 @@ static void op_choose(edict_t *self, int me)
 		return;
 
 	OP_LoadAll();
+	// its role this round, opening or not
+	op_bot[me].role = op_role_pick(self, me, t0);
+	op_bot[me].role_t0 = t0;
+	op_bot[me].perch_until = op_bot[me].perch_rest = 0;
+	op_bot[me].push_from = op_bot[me].push_checked = 0;
+	// a rusher may stop and hold, a holder go: 4-10 s after ACTION
+	op_bot[me].role_switch_at = 0;
+	if ((op_bot[me].role == OPR_RUSH || op_bot[me].role == OPR_HOLD) && random() < gi.cvar("bot_role_switch", "0.25", 0)->value)
+		op_bot[me].role_switch_at = t0 + (41 + 40 + rand() % 61) * HZ / 10;
 	if (!op.nopen)
 		return;
 
@@ -1254,15 +2504,27 @@ static void op_choose(edict_t *self, int me)
 	}
 	if (!nc)
 		return;
+	nc = op_by_side(self, cand, NULL, nc, gi.cvar("bot_sidepaths", "1", 0)->value);
 	nc = op_by_weapon(self, cand, NULL, nc);
+	nc = op_by_role(self, me, cand, nc, op_bot[me].role);
 	nc = op_by_skill(self, cand, NULL, nc);
 	int pick = cand[rand() % nc];
 	op_taken_at[pick] = t0;
+	{
+		int team = self->client->resp.team;
+		if (op_bot[me].role == OPR_RUSH && team >= 1 && team <= 2 && !role_team[team].has_rush_end) {
+			const op_run_t *r = &op.runs[pick];
+			VectorSet(role_team[team].rush_end, r->f[r->n - 1].o[0], r->f[r->n - 1].o[1], r->f[r->n - 1].o[2]);
+			role_team[team].has_rush_end = true;
+		}
+		if (getenv("DN_OP"))    // ROLE temporary
+			gi.dprintf("ROLE %d c%d team %d role %d run role %d\n", (int)level.framenum, me, team, op_bot[me].role, op.runs[pick].role);
+	}
 	op_bot[me].run = pick;
 	if (getenv("DN_OP"))    // DIFF temporary
 		gi.dprintf("DIFF %d c%d %.2f dj %d fast %d skill %.1f wc %d/%d\n", (int)level.framenum, me, op.runs[pick].diff, op.runs[pick].dj, op.runs[pick].fast, self->bot.skill.overall, op.runs[pick].wc, op_wclass(self));
 	op_bot[me].t0 = t0;
-	op_bot[me].lost = 0;
+	op_bot[me].lost = op_bot[me].resync = 0;
 }
 
 // may a body walk straight from here to there
@@ -1314,6 +2576,148 @@ static qboolean pb_on(void)
 	return pb_ptotal > 0;
 }
 
+// VIEW temporary: how far the view reaches before something solid -
+// the players' (their pieces, once) and the bots' (every half second)
+static float view_clear(const vec3_t eye, float yaw, float pitch, edict_t *skip)
+{
+	vec3_t ang = { Q_clipf(pitch, -60, 60), yaw, 0 }, fwd, end;
+	AngleVectors(ang, fwd, NULL, NULL);
+	VectorMA(eye, 2048, fwd, end);
+	trace_t tr = gi.trace((float *)eye, NULL, NULL, end, skip, MASK_SOLID);
+	return tr.fraction * 2048;
+}
+
+/*
+ * Not staring at a wall. Players look out, along the ways a man can
+ * come: their view reaches under 64 units 6% of the time, the bots' 17%
+ * (31% stood still) - the player's view replayed from a step off his
+ * place, the look toward a man heard or toward the enemy's ways taken in
+ * a straight line through the walls, the bot library's look at the next
+ * node. Out of a fight, a view stopped under bot_wallview (96) for 0.3 s
+ * turns, as a mouse turns, to the open way nearest the bearing of the
+ * likeliest enemy (a known place, else a spawn) - the doorway he would
+ * come through.
+ */
+static struct { int frames, at; float yaw, last; qboolean on, back; } offwall[MAX_CLIENTS + 1];
+
+// the view's turn from the incoming one to out, and the keys with it
+static void offwall_set(edict_t *self, bot_input_t *bi, usercmd_t *ucmd, float out, float p0)
+{
+	if (ucmd) {
+		// keys already made for the incoming view: turned with it, the same push
+		vec3_t a0 = { 0, bi->viewangles[YAW], 0 }, a1 = { 0, out, 0 }, f0, r0, f1, r1, wish;
+		AngleVectors(a0, f0, r0, NULL);
+		AngleVectors(a1, f1, r1, NULL);
+		for (int i = 0; i < 3; i++)
+			wish[i] = f0[i] * ucmd->forwardmove + r0[i] * ucmd->sidemove;
+		ucmd->forwardmove = DotProduct(wish, f1);
+		ucmd->sidemove = DotProduct(wish, r1);
+	}
+	bi->viewangles[YAW] = anglemod(out);
+	bi->viewangles[PITCH] = p0 * 0.6f;
+}
+
+void BOTLIB_ViewOffWall(edict_t *self, bot_input_t *bi, usercmd_t *ucmd)
+{
+	int me = self - g_edicts;
+	float near = gi.cvar("bot_wallview", "96", 0)->value;
+	if (me < 1 || me > MAX_CLIENTS || near <= 0 || !self->client || self->bot.see_enemies || self->health <= 0) {
+		if (me >= 1 && me <= MAX_CLIENTS)
+			offwall[me].on = offwall[me].back = false;
+		return;
+	}
+	if (offwall[me].at != level.framenum - 1)
+		offwall[me].on = offwall[me].back = false;     // a frame missed: start over
+	offwall[me].at = level.framenum;
+	vec3_t eye = { self->s.origin[0], self->s.origin[1], self->s.origin[2] + self->viewheight };
+	float p0 = bi->viewangles[PITCH] > 180 ? bi->viewangles[PITCH] - 360 : bi->viewangles[PITCH];
+	float in = bi->viewangles[YAW];
+	qboolean in_clear = view_clear(eye, in, p0, self) >= near;
+	if (offwall[me].on || offwall[me].back) {
+		// turned off the wall: held there while the incoming view still
+		// faces one, then turned back to it as a mouse turns
+		float want = in_clear ? in : offwall[me].yaw;
+		offwall[me].back = in_clear;
+		float turn = Q_clipf(anglemod(want - offwall[me].last + 180) - 180, -40, 40);
+		offwall[me].last = anglemod(offwall[me].last + turn);
+		if (in_clear && fabsf(anglemod(in - offwall[me].last + 180) - 180) < 5) {
+			offwall[me].on = offwall[me].back = false;
+			offwall[me].frames = 0;
+			return;
+		}
+		offwall_set(self, bi, ucmd, offwall[me].last, p0);
+		return;
+	}
+	if (in_clear) {
+		offwall[me].frames = 0;
+		return;
+	}
+	if (++offwall[me].frames < 3)
+		return;
+	// the way to look: open, and nearest the enemy's bearing
+	vec3_t tg[KM_MAX];
+	qboolean guess;
+	int ntg = km_targets(self, tg, KM_MAX, &guess);
+	float bear = in, bd = 1e9f;
+	for (int i = 0; i < ntg; i++) {
+		float d = Distance(tg[i], self->s.origin);
+		if (d < bd) {
+			bd = d;
+			bear = RAD2DEG(atan2f(tg[i][1] - self->s.origin[1], tg[i][0] - self->s.origin[0]));
+		}
+	}
+	float best = -1e9f, by = in;
+	for (int k = 0; k < 16; k++) {
+		float y = bear + k * 22.5f;
+		float c = view_clear(eye, y, 0, self);
+		if (c < near * 2)
+			continue;
+		float off = fabsf(anglemod(y - bear + 180) - 180);
+		float sc = min(c, 1024.0f) / 1024 + cosf(DEG2RAD(off));
+		if (sc > best) {
+			best = sc;
+			by = y;
+		}
+	}
+	offwall[me].frames = 0;
+	if (best < -1e8f)
+		return;     // shut in on every side: as it is
+	offwall[me].yaw = by;
+	offwall[me].on = true;
+	offwall[me].back = false;
+	float turn = Q_clipf(anglemod(by - in + 180) - 180, -40, 40);
+	offwall[me].last = anglemod(in + turn);
+	offwall_set(self, bi, ucmd, offwall[me].last, p0);
+}
+
+void BOTLIB_ViewProbe(edict_t *self)
+{
+	static int players_done = -1;
+	if (!getenv("DN_VIEW"))
+		return;
+	if (players_done != op.count && op.count > 0) {
+		players_done = op.count;
+		int h[6] = { 0 }, n = 0;
+		for (int i = 0; i < op.count; i += 3)
+			for (int k = 0; k < op.runs[i].n; k += 10) {
+				const op_frame_t *f = &op.runs[i].f[k];
+				vec3_t eye = { f->o[0], f->o[1], f->o[2] + 22 };
+				float d = view_clear(eye, f->yaw * 0.1f, f->pitch * 0.1f, NULL);
+				h[d < 32 ? 0 : d < 64 ? 1 : d < 128 ? 2 : d < 256 ? 3 : d < 512 ? 4 : 5]++;
+				n++;
+			}
+		gi.dprintf("VIEWPLAYERS n %d <32 %d <64 %d <128 %d <256 %d <512 %d more %d\n", n, h[0], h[1], h[2], h[3], h[4], h[5]);
+	}
+	if ((level.framenum + (self - g_edicts)) % 5 || !team_round_going || lights_camera_action > 0 || self->health <= 0 || self->solid == SOLID_NOT)
+		return;
+	vec3_t eye = { self->s.origin[0], self->s.origin[1], self->s.origin[2] + self->viewheight };
+	float d = view_clear(eye, self->client->v_angle[YAW], self->client->v_angle[PITCH], self);
+	int me = self - g_edicts;
+	gi.dprintf("VIEW %d c%d clear %.0f src %s%d see %d speed %.0f\n", (int)level.framenum, me, d,
+		BOTLIB_MoveActive(self) ? "move" : BOTLIB_OpeningActive(self) ? (op_bot[me].run >= op.nopen ? "flow" : "opening") : BOTLIB_FightActive(self) ? "fight" : "botlib",
+		BOTLIB_OpeningActive(self) ? op_bot[me].view_src : 0, self->bot.see_enemies, VectorLength(tv(self->velocity[0], self->velocity[1], 0)));
+}
+
 // a bot's frame, alive and in the round
 void BOTLIB_PlaceTick(edict_t *self)
 {
@@ -1345,8 +2749,677 @@ static int pb_pick(const int *cand, int nc)
 	return cand[nc - 1];
 }
 
+/*
+ * Pushing together. With the numbers - more of them alive than of the
+ * enemy (the kill feed tells everyone), or more of them near a foe than
+ * he has near him (by what the team saw and heard, never where he is) -
+ * the team goes at him at once: holders and the rest hunt, snipers half
+ * the time, and every pusher on the same foe (the known one nearest the
+ * team's middle), so they arrive together. Weighed every half second;
+ * bot_push (0.85) is the chance a bot joins when it could.
+ */
+#define PUSH_NEAR_MINE  900     // teammates this near the foe count with the push
+#define PUSH_NEAR_THEIRS 600    // his teammates this near him count against it
+
+static int team_alive(int team)
+{
+	int n = 0;
+	for (int c = 1; c <= game.maxclients; c++) {
+		edict_t *e = g_edicts + c;
+		if (e->inuse && e->client && e->client->resp.team == team && e->solid != SOLID_NOT && e->health > 0)
+			n++;
+	}
+	return n;
+}
+
+static qboolean op_push(edict_t *self, int me)
+{
+	if (level.framenum - op_bot[me].push_checked < HZ / 2)
+		return op_bot[me].push_from != 0;
+	op_bot[me].push_checked = level.framenum;
+	int team = self->client ? self->client->resp.team : 0;
+	float chance = gi.cvar("bot_push", "0.85", 0)->value;
+	qboolean was = op_bot[me].push_from != 0;
+	if (team < 1 || team > 2 || chance <= 0 || !team_round_going || lights_camera_action > 0) {
+		op_bot[me].push_from = 0;
+		return false;
+	}
+	int mine = team_alive(team), theirs = team_alive(3 - team);
+	// the foes it knows of, and the team's middle
+	vec3_t known[KM_MAX];
+	int nk = 0;
+	for (int c = 1; c <= game.maxclients && c <= KM_MAX; c++)
+		if (km_enemy(self, g_edicts + c) && km_where(self, c, known[nk], NULL, NULL))
+			nk++;
+	vec3_t mid = { 0, 0, 0 };
+	int nm = 0;
+	for (int c = 1; c <= game.maxclients; c++) {
+		edict_t *e = g_edicts + c;
+		if (e->inuse && e->client && e->client->resp.team == team && e->solid != SOLID_NOT && e->health > 0) {
+			VectorAdd(mid, e->s.origin, mid);
+			nm++;
+		}
+	}
+	if (nm)
+		VectorScale(mid, 1.0f / nm, mid);
+	int why = 0, best = -1;
+	float bd = 1e9f;
+	for (int k = 0; k < nk; k++) {
+		float d = Distance(known[k], mid);
+		if (d < bd) {
+			bd = d;
+			best = k;
+		}
+	}
+	if (best >= 0 && mine >= 2 && mine > theirs)
+		why = 1;
+	else {
+		// locally: any known foe with fewer of his own near him than ours
+		for (int k = 0; k < nk && !why; k++) {
+			int ours = 0, his = 0;
+			for (int c = 1; c <= game.maxclients; c++) {
+				edict_t *e = g_edicts + c;
+				if (e->inuse && e->client && e->client->resp.team == team && e->solid != SOLID_NOT && e->health > 0 &&
+					Distance(e->s.origin, known[k]) < PUSH_NEAR_MINE)
+					ours++;
+			}
+			for (int j = 0; j < nk; j++)
+				if (Distance(known[j], known[k]) < PUSH_NEAR_THEIRS)
+					his++;
+			if (ours >= 2 && ours > his && Distance(self->s.origin, known[k]) < PUSH_NEAR_MINE) {
+				why = 2;
+				best = k;
+			}
+		}
+	}
+	if (!why) {
+		op_bot[me].push_from = 0;
+		return false;
+	}
+	if (!was) {
+		float p = chance;
+		if (op_wclass(self) == 1)
+			p *= 0.5f;      // the rifle stays back half the time
+		if (random() >= p) {
+			op_bot[me].push_checked = level.framenum + 2 * HZ;  // not this time: weighed again in 2.5 s
+			return false;
+		}
+		op_bot[me].push_from = level.framenum;
+		if (getenv("DN_OP"))    // PUSH temporary
+			gi.dprintf("PUSH %d c%d why %d mine %d theirs %d known %d\n", (int)level.framenum, me, why, mine, theirs, nk);
+	}
+	op_bot[me].push_why = why;
+	VectorCopy(known[best], op_bot[me].push_at);
+	return true;
+}
+
+/*
+ * Perches: where the players with the sniper rifle stood still high up
+ * (the upper third of the heights the players were at), from their
+ * recorded movement. A sniper, or a holder in its role's time, low and
+ * without one in sight, walks the nav graph to one (weighted by how long
+ * they stood there and how near it is) - the pieces of the players'
+ * movement near the bot hardly ever go up once it is down (the bots'
+ * snipers were upstairs 20-35% of the time, the players' 48%).
+ */
+#define PERCH_MAX   32
+static struct {
+	int     n, built_for;
+	vec3_t  o[PERCH_MAX];
+	float   w[PERCH_MAX];
+	int     node[PERCH_MAX];
+	float   zhigh;
+} perch = { 0, -1 };
+
+static int perch_cmp(const void *a, const void *b)
+{
+	float x = *(const float *)a, y = *(const float *)b;
+	return x < y ? -1 : x > y;
+}
+
+static void perch_build(void)
+{
+	if (perch.built_for == op.count)
+		return;
+	perch.built_for = op.count;
+	perch.n = 0;
+	// the upper third of the heights
+	static float zs[65536];
+	int nz = 0;
+	for (int i = 0; i < op.count; i++)
+		for (int k = 0; k < op.runs[i].n; k += 5)
+			if (nz < 65536)
+				zs[nz++] = op.runs[i].f[k].o[2];
+	if (nz < 100)
+		return;
+	qsort(zs, nz, sizeof(float), perch_cmp);
+	perch.zhigh = zs[nz * 2 / 3];
+	// sniper frames standing still up there, by cells of 128 x 128 x 64
+	#define PC 4096
+	static int key[PC], cnt[PC];
+	static vec3_t sum[PC];
+	memset(key, 0, sizeof(key));
+	memset(cnt, 0, sizeof(cnt));
+	memset(sum, 0, sizeof(sum));
+	for (int i = 0; i < op.count; i++) {
+		const op_run_t *r = &op.runs[i];
+		if (r->wc != 1)
+			continue;
+		for (int k = 1; k < r->n; k++) {
+			vec3_t a, b;
+			op_origin(&r->f[k - 1], a);
+			op_origin(&r->f[k], b);
+			if (b[2] < perch.zhigh || !(r->f[k].flags & OPF_GROUND))
+				continue;
+			float dx = b[0] - a[0], dy = b[1] - a[1];
+			if (dx * dx + dy * dy > 4 * 4)      // under 40 u/s
+				continue;
+			int kk = (((int)floorf(b[0] / 128) & 1023) << 20) | (((int)floorf(b[1] / 128) & 1023) << 10) | ((int)floorf(b[2] / 64) & 1023);
+			unsigned h = ((unsigned)kk * 2654435761u) & (PC - 1);
+			while (cnt[h] && key[h] != kk)
+				h = (h + 1) & (PC - 1);
+			key[h] = kk;
+			cnt[h]++;
+			VectorAdd(sum[h], b, sum[h]);
+		}
+	}
+	// the busiest, on the graph
+	for (;;) {
+		int best = -1;
+		for (int h = 0; h < PC; h++)
+			if (cnt[h] > 20 && (best < 0 || cnt[h] > cnt[best]))
+				best = h;
+		if (best < 0 || perch.n >= PERCH_MAX)
+			break;
+		vec3_t o;
+		VectorScale(sum[best], 1.0f / cnt[best], o);
+		int node = tv_nearest_node(o, 128);
+		if (node != INVALID) {
+			VectorCopy(o, perch.o[perch.n]);
+			perch.w[perch.n] = cnt[best];
+			perch.node[perch.n++] = node;
+		}
+		cnt[best] = 0;
+	}
+	#undef PC
+	gi.dprintf("perches: %d (high from z %.0f), busiest %.0f frames\n", perch.n, perch.zhigh, perch.n ? perch.w[0] : 0);
+}
+
+// walking to a perch (true: leave it the bot library's path)
+static qboolean perch_go(edict_t *self, int me, qboolean sniper, int role, qboolean push)
+{
+	if (gi.cvar("bot_perch", "1", 0)->value <= 0 || push || (!sniper && role != OPR_HOLD)) {
+		op_bot[me].perch_until = 0;
+		return false;
+	}
+	perch_build();
+	if (!perch.n)
+		return false;
+	if (op_bot[me].perch_until > level.framenum) {
+		const float *o = perch.o[op_bot[me].perch];
+		if (fabsf(o[0] - self->s.origin[0]) < 96 && fabsf(o[1] - self->s.origin[1]) < 96 && self->s.origin[2] > o[2] - 32) {
+			op_bot[me].perch_until = 0;     // there: the pieces from here on
+			op_bot[me].perch_rest = level.framenum + 20 * HZ;
+			if (getenv("DN_OP"))    // PERCH temporary
+				gi.dprintf("PERCHED %d c%d %d\n", (int)level.framenum, me, op_bot[me].perch);
+			return false;
+		}
+		if (self->bot.state == BOT_MOVE_STATE_MOVE && self->bot.goal_node == perch.node[op_bot[me].perch])
+			return true;
+		// a fight, a plan or a piece's end reset the path: the way there again
+		if (BOTLIB_CanGotoNode(self, perch.node[op_bot[me].perch], false)) {
+			self->bot.goal_node = perch.node[op_bot[me].perch];
+			self->bot.state = BOT_MOVE_STATE_MOVE;
+			return true;
+		}
+		if (getenv("DN_OP"))    // PERCH temporary
+			gi.dprintf("PERCHLOST %d c%d dist %.0f\n", (int)level.framenum, me, Distance(self->s.origin, o));
+		op_bot[me].perch_until = 0;
+		op_bot[me].perch_rest = level.framenum + 5 * HZ;
+		return false;
+	}
+	if (level.framenum < op_bot[me].perch_rest || self->s.origin[2] >= perch.zhigh)
+		return false;
+	// teammates' perches are taken
+	int team = self->client->resp.team;
+	float sum = 0, w[PERCH_MAX];
+	for (int p = 0; p < perch.n; p++) {
+		w[p] = perch.w[p] / (1 + Distance(perch.o[p], self->s.origin) / 600);
+		for (int c = 1; c <= game.maxclients && c <= MAX_CLIENTS; c++) {
+			edict_t *t = g_edicts + c;
+			if (c != me && t->inuse && t->client && t->client->resp.team == team && op_bot[c].perch_until > level.framenum && op_bot[c].perch == p)
+				w[p] = 0;
+		}
+		sum += w[p];
+	}
+	if (sum <= 0)
+		return false;
+	float x = random() * sum;
+	int pick = perch.n - 1;
+	for (int p = 0; p < perch.n; p++)
+		if ((x -= w[p]) <= 0) {
+			pick = p;
+			break;
+		}
+	if (!BOTLIB_CanGotoNode(self, perch.node[pick], false)) {
+		op_bot[me].perch_rest = level.framenum + 5 * HZ;
+		return false;
+	}
+	self->bot.goal_node = perch.node[pick];
+	self->bot.state = BOT_MOVE_STATE_MOVE;
+	op_bot[me].perch = pick;
+	op_bot[me].perch_until = level.framenum + 25 * HZ;
+	if (getenv("DN_OP"))    // PERCH temporary
+		gi.dprintf("PERCH %d c%d to %d (%.0f %.0f %.0f) from z %.0f\n", (int)level.framenum, me, pick, perch.o[pick][0], perch.o[pick][1], perch.o[pick][2], self->s.origin[2]);
+	return true;
+}
+
+// Up the players' climbs as they went up them: a bot passing the takeoff
+// of a jump at least bot_ledge_count (30) players made takes it, with the
+// chance bot_ledge (0.5), by a path to its landing. Bots walked past the
+// (1684,116) double jump to the ledge twice as often as players and stood
+// on the ledge half as often: none of the pieces they chose there climbed
+// (11 Dec 2026)
+static qboolean ledge_go(edict_t *self, int me, qboolean push)
+{
+	float chance = gi.cvar("bot_ledge", "0.5", 0)->value;
+	if (chance <= 0 || push) {
+		op_bot[me].ledge_until = 0;
+		return false;
+	}
+	if (op_bot[me].ledge_until > level.framenum) {
+		const float *o = op_bot[me].ledge_at;
+		if (self->groundentity && fabsf(o[0] - self->s.origin[0]) < 96 && fabsf(o[1] - self->s.origin[1]) < 96 && self->s.origin[2] > o[2] - 24) {
+			op_bot[me].ledge_until = 0;     // up: the pieces from here on
+			if (getenv("DN_OP"))    // LEDGE temporary
+				gi.dprintf("LEDGEUP %d c%d\n", (int)level.framenum, me);
+			return false;
+		}
+		if (self->bot.state == BOT_MOVE_STATE_MOVE && self->bot.goal_node == op_bot[me].ledge)
+			return true;
+		if (BOTLIB_CanGotoNode(self, op_bot[me].ledge, false)) {
+			self->bot.goal_node = op_bot[me].ledge;
+			self->bot.state = BOT_MOVE_STATE_MOVE;
+			return true;
+		}
+		op_bot[me].ledge_until = 0;
+		return false;
+	}
+	if (level.framenum < op_bot[me].ledge_rest || !self->groundentity)
+		return false;
+	// the skilled seek the hard ones: from skill 5 to 10 the chance to 0.9,
+	// the look out to 500, the next look after 8 s not 20, jumps 10 players
+	// made, not 30, and the hardest in reach, not the most used
+	float sk = Q_clipf((BOTLIB_SkillLevel(self) - 5) / 5, 0, 1) * gi.cvar("bot_ledge_skill", "1", 0)->value;
+	chance = min(chance + (0.9f - chance) * sk, 1.0f);
+	int mincount = (int)gi.cvar("bot_ledge_count", "30", 0)->value;
+	mincount = (int)(mincount - (mincount - 10) * sk);
+	vec3_t land;
+	int node = BOTLIB_MoveClimbNear(self->s.origin, 300 + 200 * sk, mincount, land, sk, BOTLIB_PathSkillCap(self));
+	if (node < 0)
+		return false;
+	op_bot[me].ledge_rest = level.framenum + (int)((20 - 12 * sk) * HZ);   // one look per pass
+	if (random() >= chance || !BOTLIB_CanGotoNode(self, node, false))
+		return false;
+	op_bot[me].ledge = node;
+	VectorCopy(land, op_bot[me].ledge_at);
+	op_bot[me].ledge_until = level.framenum + 8 * HZ;
+	self->bot.goal_node = node;
+	self->bot.state = BOT_MOVE_STATE_MOVE;
+	if (getenv("DN_OP"))    // LEDGE temporary
+		gi.dprintf("LEDGE %d c%d to %.0f %.0f %.0f from %.0f %.0f %.0f\n", (int)level.framenum, me, land[0], land[1], land[2], self->s.origin[0], self->s.origin[1], self->s.origin[2]);
+	return true;
+}
+
+/*
+ * On a roof, as the players were on gangsta's (3571 minutes of them, 11
+ * Dec 2026; the roofs with a middle - a node 96 or more from a drop): up
+ * there 31% of their time (the bots 19%), standing 16% of it, and of
+ * that in the middle 45% (the bots 31-34%, 21-27% with a teammate's
+ * fight near). Their holds are short - 1.4 s at the median, 90% under
+ * 3 s - and they came to the edge 8 times a minute, quiet or with shots
+ * heard or a teammate fighting near alike (8.4, 8.7, 8.0).
+ * A bot on a roof (read from the map: the sky straight over it and a drop
+ * of 96 or more within 256 - roof_node) that is not rushing or pushing:
+ *   - with nobody known about lately (seen, heard or called out within
+ *     bot_roof_know, 3 s, and within bot_roof_range, 1200): to the roof's
+ *     middle - the node at its height within 500 furthest from a drop -
+ *     and holds there 1-3 s (bot_roof_hold 1 scales it), then its way
+ *     on, and again 2-6 s later;
+ *   - with a man known about: a peek with the chance bot_roofpeek (0.5)
+ *     when a teammate within 800 of it fights him, bot_roofpeek_sound
+ *     (0.5) when he is only heard or called out - a look once a second -
+ *     to the nearest node on the roof with him in sight from it, held
+ *     2-3 s, and back to the middle if he did not show;
+ *   - its next piece, with the chance bot_roofstay (0.5), one that ends
+ *     on a roof.
+ */
+enum { ROOF_NONE, ROOF_MID, ROOF_HOLD, ROOF_PEEK, ROOF_PEEKHOLD };
+static float *roof_clear;       // per node: how far to a drop (-1 not yet)
+static signed char *roof_flag;  // per node: a roof (from the map: sky above, a drop near), -1 not yet
+static int roof_clear_n;
+
+static float roof_clearance(int n)
+{
+	if (roof_clear_n != numnodes) {
+		free(roof_clear);
+		roof_clear = malloc(sizeof(float) * (numnodes ? numnodes : 1));
+		free(roof_flag);
+		roof_flag = malloc(numnodes ? numnodes : 1);
+		for (int i = 0; i < numnodes; i++) {
+			roof_clear[i] = -1;
+			roof_flag[i] = -1;
+		}
+		roof_clear_n = numnodes;
+	}
+	if (n < 0 || n >= numnodes)
+		return 0;
+	if (roof_clear[n] >= 0)
+		return roof_clear[n];
+	float best = 256;
+	vec3_t o = { nodes[n].origin[0], nodes[n].origin[1], nodes[n].origin[2] + 8 };
+	for (int a = 0; a < 8; a++) {
+		vec3_t dir = { cosf(a * M_PI / 4), sinf(a * M_PI / 4), 0 }, p, q, prev;
+		VectorCopy(o, prev);
+		for (float d = 16; d < best; d += 16) {
+			VectorMA(o, d, dir, p);
+			if (gi.trace(prev, NULL, NULL, p, NULL, MASK_PLAYERSOLID).fraction < 1)
+				break;      // a wall: no drop this way
+			VectorCopy(p, q);
+			q[2] -= 72;
+			if (gi.trace(p, NULL, NULL, q, NULL, MASK_PLAYERSOLID).fraction == 1) {
+				best = d;   // nothing under: the edge
+				break;
+			}
+			VectorCopy(p, prev);
+		}
+	}
+	roof_clear[n] = best;
+	return best;
+}
+
+// Read from the map's own brushes: a node is on a roof with the sky
+// straight over it (not an upper floor indoors) and a drop of 96 or more
+// within 256 of it (not the open ground)
+static qboolean roof_node(int n)
+{
+	roof_clearance(n);      // (sizes the tables)
+	if (n < 0 || n >= numnodes)
+		return false;
+	if (roof_flag[n] >= 0)
+		return roof_flag[n];
+	roof_flag[n] = 0;
+	vec3_t o = { nodes[n].origin[0], nodes[n].origin[1], nodes[n].origin[2] + 8 }, up;
+	VectorCopy(o, up);
+	up[2] += 8192;
+	trace_t tr = gi.trace(o, NULL, NULL, up, NULL, MASK_SOLID);
+	if (tr.fraction == 1 || !tr.surface || !(tr.surface->flags & SURF_SKY))
+		return false;
+	for (int a = 0; a < 8; a++) {
+		vec3_t dir = { cosf(a * M_PI / 4), sinf(a * M_PI / 4), 0 }, p, q, prev;
+		VectorCopy(o, prev);
+		for (float d = 16; d <= 256; d += 16) {
+			VectorMA(o, d, dir, p);
+			if (gi.trace(prev, NULL, NULL, p, NULL, MASK_PLAYERSOLID).fraction < 1)
+				break;
+			VectorCopy(p, q);
+			q[2] -= 96;
+			if (gi.trace(p, NULL, NULL, q, NULL, MASK_PLAYERSOLID).fraction == 1) {
+				roof_flag[n] = 1;
+				return true;
+			}
+			VectorCopy(p, prev);
+		}
+	}
+	return false;
+}
+
+static qboolean roof_on(edict_t *self)
+{
+	if (!self->groundentity || numnodes <= 0)
+		return false;
+	int n = tv_nearest_node(self->s.origin, 96);
+	return n != INVALID && roof_node(n) && fabsf(nodes[n].origin[2] - self->s.origin[2]) < 40;
+}
+
+// the freshest known man within range, and whether a teammate near fights him
+static qboolean roof_threat(edict_t *self, vec3_t at, qboolean *mate_fights)
+{
+	int me = self - g_edicts, best_age = (int)(gi.cvar("bot_roof_know", "3", 0)->value * HZ) + 1, him = 0;
+	float range = gi.cvar("bot_roof_range", "1200", 0)->value;
+	for (int c = 1; c <= game.maxclients && c <= KM_MAX; c++) {
+		edict_t *e = g_edicts + c;
+		vec3_t o;
+		int age;
+		if (km_enemy(self, e) && km_where(self, c, o, &age, NULL) && age < best_age && Distance(o, self->s.origin) < range) {
+			best_age = age;
+			VectorCopy(o, at);
+			him = c;
+		}
+	}
+	*mate_fights = false;
+	if (!him)
+		return false;
+	for (int c = 1; c <= game.maxclients && c <= MAX_CLIENTS; c++) {
+		edict_t *t = g_edicts + c;
+		if (c == me || !t->inuse || !t->client || !IS_ALIVE(t) || !OnSameTeam(self, t) || Distance(t->s.origin, self->s.origin) > 800)
+			continue;
+		// a bot in sight of him, or anyone who has hurt him or been hurt lately
+		if ((t->is_bot && t->bot.see_enemies && t->enemy == g_edicts + him) ||
+			(km[c][him].at && level.framenum - km[c][him].at < HZ && km[c][him].how == KM_SEEN))
+			*mate_fights = true;
+	}
+	return true;
+}
+
+static int roof_pick_mid(edict_t *self)
+{
+	int best = -1;
+	float bs = -1e9f;
+	for (int n = 0; n < numnodes; n++) {
+		if (fabsf(nodes[n].origin[2] - self->s.origin[2]) > 32 || Distance(nodes[n].origin, self->s.origin) > 500 || !roof_node(n))
+			continue;
+		float d = Distance(nodes[n].origin, self->s.origin);
+		if (d > 500)
+			continue;
+		float s = roof_clearance(n) - d * 0.15f;
+		if (s > bs) {
+			bs = s;
+			best = n;
+		}
+	}
+	return best;
+}
+
+static int roof_pick_peek(edict_t *self, const vec3_t at)
+{
+	vec3_t p = { at[0], at[1], at[2] + 16 };
+	int best = -1;
+	float bd = 1e9f;
+	for (int n = 0; n < numnodes; n++) {
+		if (fabsf(nodes[n].origin[2] - self->s.origin[2]) > 32)
+			continue;
+		float d = Distance(nodes[n].origin, self->s.origin);
+		if (d > 600 || d >= bd || !roof_node(n))
+			continue;
+		vec3_t eye = { nodes[n].origin[0], nodes[n].origin[1], nodes[n].origin[2] + 22 };
+		if (gi.trace(eye, NULL, NULL, p, NULL, MASK_SOLID).fraction < 1)
+			continue;
+		bd = d;
+		best = n;
+	}
+	return best;
+}
+
+static qboolean roof_path(edict_t *self, int me, int node)
+{
+	if (self->bot.state == BOT_MOVE_STATE_MOVE && self->bot.goal_node == node)
+		return true;
+	if (!BOTLIB_CanGotoNode(self, node, false))
+		return false;
+	self->bot.goal_node = node;
+	self->bot.state = BOT_MOVE_STATE_MOVE;
+	return true;
+}
+
+static void roof_set(edict_t *self, int me, int mode, int node, float secs, const char *why)
+{
+	op_bot[me].roof = mode;
+	op_bot[me].roof_node = node;
+	op_bot[me].roof_until = level.framenum + (int)(secs * HZ);
+	if (node >= 0)
+		VectorCopy(nodes[node].origin, op_bot[me].roof_at);
+	if (getenv("DN_OP"))    // ROOF temporary
+		gi.dprintf("ROOF %d c%d %s node %d at %.0f %.0f %.0f from %.0f %.0f %.0f clear %.0f\n", (int)level.framenum, me, why, node,
+			node >= 0 ? nodes[node].origin[0] : 0, node >= 0 ? nodes[node].origin[1] : 0, node >= 0 ? nodes[node].origin[2] : 0,
+			self->s.origin[0], self->s.origin[1], self->s.origin[2], node >= 0 ? roof_clearance(node) : 0);
+}
+
+static qboolean roof_go(edict_t *self, int me, int role, qboolean push)
+{
+	if (gi.cvar("bot_roof", "1", 0)->value <= 0 || push || role == OPR_RUSH || !roof_on(self)) {
+		op_bot[me].roof = ROOF_NONE;
+		return false;
+	}
+	int mode = op_bot[me].roof;
+	if (mode != ROOF_NONE && level.framenum > op_bot[me].roof_until) {
+		if (mode == ROOF_PEEKHOLD || mode == ROOF_PEEK) {
+			int mid = roof_pick_mid(self);      // he did not show: back from the edge
+			if (mid >= 0 && roof_path(self, me, mid)) {
+				roof_set(self, me, ROOF_MID, mid, 8, "back");
+				return true;
+			}
+		}
+		op_bot[me].roof = ROOF_NONE;
+		op_bot[me].roof_rest = level.framenum + (int)((2 + 4 * random()) * HZ);
+		return false;
+	}
+	vec3_t at = { 0 };
+	qboolean fights;
+	qboolean known = roof_threat(self, at, &fights);
+	// a man known: a look for a peek, once a second
+	if (known && mode != ROOF_PEEK && mode != ROOF_PEEKHOLD && level.framenum >= op_bot[me].roof_look) {
+		op_bot[me].roof_look = level.framenum + HZ;
+		float p = fights ? gi.cvar("bot_roofpeek", "0.5", 0)->value : gi.cvar("bot_roofpeek_sound", "0.5", 0)->value;
+		if (random() < p) {
+			int n = roof_pick_peek(self, at);
+			if (n >= 0 && roof_path(self, me, n)) {
+				roof_set(self, me, ROOF_PEEK, n, 5, fights ? "peek-fight" : "peek");
+				return true;
+			}
+		}
+	}
+	switch (mode) {
+	case ROOF_PEEK:
+		if (Distance(self->s.origin, op_bot[me].roof_at) < 40) {
+			roof_set(self, me, ROOF_PEEKHOLD, op_bot[me].roof_node, 2 + random(), "peeking");
+			return true;
+		}
+		return roof_path(self, me, op_bot[me].roof_node);
+	case ROOF_PEEKHOLD:
+	case ROOF_HOLD:
+		return true;                // (a man known: the look for a peek above, each second)
+	case ROOF_MID:
+		if (Distance(self->s.origin, op_bot[me].roof_at) < 40) {
+			roof_set(self, me, ROOF_HOLD, op_bot[me].roof_node, (1 + 2 * random()) * gi.cvar("bot_roof_hold", "1", 0)->value, "hold");
+			return true;
+		}
+		return roof_path(self, me, op_bot[me].roof_node) || (op_bot[me].roof = ROOF_NONE, false);
+	}
+	// up on a roof, nothing on: to its middle
+	if (known || level.framenum < op_bot[me].roof_rest)
+		return false;
+	int mid = roof_pick_mid(self);
+	if (mid < 0)
+		return false;
+	if (Distance(nodes[mid].origin, self->s.origin) < 40) {
+		roof_set(self, me, ROOF_HOLD, mid, (1 + 2 * random()) * gi.cvar("bot_roof_hold", "1", 0)->value, "hold");
+		return true;
+	}
+	if (!roof_path(self, me, mid))
+		return false;
+	roof_set(self, me, ROOF_MID, mid, 8, "mid");
+	return true;
+}
+
+// on a roof: with nobody known about, none of the pieces that end at a
+// roof's edge - players go to the edge to shoot (a shot within 2 s of 58%
+// of their trips there, the bots' 28%), and the bots walked to it for
+// nothing; then, with the chance bot_roofstay, the pieces that end on one
+static int op_by_roof(edict_t *self, int *list, float *dist, int n)
+{
+	if (n < 2 || !roof_on(self))
+		return n;
+	vec3_t at;
+	qboolean fights;
+	if (gi.cvar("bot_roofedge", "1", 0)->value > 0 && !roof_threat(self, at, &fights)) {
+		int m = 0;
+		for (int c = 0; c < n; c++) {
+			const op_run_t *r = &op.runs[list[c]];
+			vec3_t end;
+			op_origin(&r->f[r->n - 1], end);
+			int node = tv_nearest_node(end, 96);
+			if (node != INVALID && roof_node(node) && fabsf(nodes[node].origin[2] - end[2]) < 40 && roof_clearance(node) <= 48)
+				continue;
+			if (dist)
+				dist[m] = dist[c];
+			list[m++] = list[c];
+		}
+		if (m)
+			n = m;
+	}
+	if (n < 2 || random() >= gi.cvar("bot_roofstay", "0.5", 0)->value)
+		return n;
+	int m = 0;
+	for (int c = 0; c < n; c++) {
+		const op_run_t *r = &op.runs[list[c]];
+		vec3_t end;
+		op_origin(&r->f[r->n - 1], end);
+		int node = tv_nearest_node(end, 96);
+		if (node != INVALID && roof_node(node) && fabsf(nodes[node].origin[2] - end[2]) < 40) {
+			if (dist)
+				dist[m] = dist[c];
+			list[m++] = list[c];
+		}
+	}
+	return m ? m : n;
+}
+
+// holding on the roof (the middle, or a peek): no keys, the view free
+qboolean BOTLIB_RoofHold(edict_t *self)
+{
+	int me = self - g_edicts;
+	if (me < 1 || me > MAX_CLIENTS || self->bot.see_enemies)
+		return false;
+	int m = op_bot[me].roof;
+	return (m == ROOF_HOLD || m == ROOF_PEEKHOLD) && level.framenum <= op_bot[me].roof_until && roof_on(self);
+}
+
+static void roof_dump(void)     // ROOF temporary: the roof nodes, for the analysis
+{
+	static int dumped;
+	if (dumped || !getenv("DN_ROOFDUMP") || numnodes <= 0)
+		return;
+	dumped = 1;
+	int sky = 0, hit = 0, roofs = 0;
+	for (int n = 0; n < numnodes; n++) {
+		vec3_t o = { nodes[n].origin[0], nodes[n].origin[1], nodes[n].origin[2] + 8 }, up = { o[0], o[1], o[2] + 8192 };
+		trace_t tr = gi.trace(o, NULL, NULL, up, NULL, MASK_SOLID);
+		hit += tr.fraction < 1;
+		sky += tr.fraction < 1 && tr.surface && (tr.surface->flags & SURF_SKY);
+		if (n < 3)
+			gi.dprintf("ROOFDBG node %d frac %.3f surf %s flags %x\n", n, tr.fraction, tr.surface ? tr.surface->name : "-", tr.surface ? tr.surface->flags : 0);
+		if (roof_node(n)) {
+			roofs++;
+			gi.dprintf("ROOFNODE %d %.0f %.0f %.0f %.0f\n", n, nodes[n].origin[0], nodes[n].origin[1], nodes[n].origin[2], roof_clearance(n));
+		}
+	}
+	gi.dprintf("ROOFDBG nodes %d hit %d sky %d roofs %d\n", numnodes, hit, sky, roofs);
+}
+
 static qboolean fl_choose(edict_t *self, int me)
 {
+	roof_dump();
 	static cvar_t *bot_flows;
 	if (!bot_flows)
 		bot_flows = gi.cvar("bot_flows", "1", 0);
@@ -1417,10 +3490,19 @@ static qboolean fl_choose(edict_t *self, int me)
 					}
 				}
 			}
+	// the enemy's spawn tells where he comes from early in the round; by
+	// the end of it he is anywhere
+	float sp = gi.cvar("bot_sidepaths", "1", 0)->value * max(0.25f, 1 - current_round_length / (gi.cvar("bot_spawnlook_fade", "45", 0)->value * HZ));
+	nc = op_by_side(self, cand, NULL, nc, sp);
+	nn = op_by_side(self, near, near_d, nn, sp);
 	nc = op_by_weapon(self, cand, NULL, nc);
 	nn = op_by_weapon(self, near, near_d, nn);
 	nc = op_by_skill(self, cand, NULL, nc);
 	nn = op_by_skill(self, near, near_d, nn);
+	nc = op_by_chain(self, me, cand, NULL, nc);
+	nn = op_by_chain(self, me, near, near_d, nn);
+	nc = op_by_roof(self, cand, NULL, nc);
+	nn = op_by_roof(self, near, near_d, nn);
 	int pick = -1;
 	qboolean walk = false;
 	static cvar_t *bot_hunt;
@@ -1429,18 +3511,50 @@ static qboolean fl_choose(edict_t *self, int me)
 	// late in the round the players go looking: certain from 20 s on
 	float hunt = bot_hunt->value;
 	qboolean late = current_round_length > gi.cvar("bot_huntlate", "8", 0)->value * HZ;
+	// a sniper holds high ground and lets them come: players with the rifle
+	// are upstairs 48% of their time, the bots with it were 12% (they hunted
+	// like the rest, certain from 8 s on). Not looking for good until a
+	// minute in, and a quarter of the time before ("bot_sniperhigh")
+	static cvar_t *sniperhigh;
+	if (!sniperhigh)
+		sniperhigh = gi.cvar("bot_sniperhigh", "1", 0);
+	qboolean sniper = sniperhigh->value > 0 && op_wclass(self) == 1;
+	int role = op_role(self);
+	if (sniper || role == OPR_SNIPE) {
+		// the rifle holds back the whole round, roles or not (once the
+		// roles ran out at 12 s the snipers hunted like the rest)
+		late = current_round_length > 60 * HZ;
+		if (!late)
+			hunt = min(hunt, 0.25f);
+	} else if (role == OPR_HOLD) {
+		late = false;
+		hunt = 0;
+	} else if (role == OPR_RUSH)
+		late = true;    // at them from the start
+	qboolean push = op_push(self, me);
+	if (push || glimpse_closein(self, me)) {
+		late = true;
+		hunt = 1;
+	}
+	if (roof_go(self, me, role, push) || ledge_go(self, me, push) || perch_go(self, me, sniper, role, push))
+		return false;
 	if (late && hunt > 0)
 		hunt = 1;
-	if (late && !fleeing && nn > 0) {
+	// where it believes the enemy is (never where he is: km_targets)
+	vec3_t tg[KM_MAX];
+	qboolean guess;
+	int ntg = km_targets(self, tg, KM_MAX, &guess);
+	if (push) {
+		VectorCopy(op_bot[me].push_at, tg[0]);     // all on the same foe
+		ntg = 1;
+		guess = false;
+	}
+	if (late && !fleeing && nn > 0 && ntg && !guess) {
 		// none of the pieces here gets it nearer him: one a little off that does
 		float now = 1e9f, best_here = 1e9f, best_near = 1e9f;
 		int bn = -1;
-		for (int i = 0; i <= num_players; i++) {
-			edict_t *o = players[i];
-			if (!o || o == self || !o->inuse || o->solid == SOLID_NOT || o->health <= 0 || OnSameTeam(self, o))
-				continue;
-			now = min(now, Distance(self->s.origin, o->s.origin));
-		}
+		for (int i = 0; i < ntg; i++)
+			now = min(now, Distance(self->s.origin, tg[i]));
 		for (int pass = 0; pass < 2; pass++) {
 			int cnt = pass ? nn : nc, *list = pass ? near : cand;
 			for (int c = 0; c < cnt; c++) {
@@ -1448,12 +3562,8 @@ static qboolean fl_choose(edict_t *self, int me)
 				vec3_t e;
 				op_origin(&r->f[r->n - 1], e);
 				float d = 1e9f;
-				for (int i = 0; i <= num_players; i++) {
-					edict_t *o = players[i];
-					if (!o || o == self || !o->inuse || o->solid == SOLID_NOT || o->health <= 0 || OnSameTeam(self, o))
-						continue;
-					d = min(d, Distance(e, o->s.origin));
-				}
+				for (int i = 0; i < ntg; i++)
+					d = min(d, Distance(e, tg[i]));
 				if (!pass)
 					best_here = min(best_here, d);
 				else if (d < best_near) {
@@ -1472,7 +3582,25 @@ static qboolean fl_choose(edict_t *self, int me)
 			nc = 0;
 		}
 	}
-	if (pick < 0 && nc > 1 && !fleeing && random() < hunt) {
+	// the climbs taken up as the players took them: bots walked past the
+	// map's busiest double jump twice as often as the players, and were
+	// up on its ledge half as often - the hunt and the other filters left
+	// the climbing pieces out. Of the pieces that fit, those climbing in
+	// their first 3 s, with the chance bot_climbbias (off: 0.5 changed nothing at that ledge, 11 Dec 2026)
+	if (pick < 0 && nc > 1 && !fleeing && random() < gi.cvar("bot_climbbias", "0", 0)->value) {
+		int m = 0;
+		for (int c = 0; c < nc; c++)
+			if (op.runs[cand[c]].climb_t >= 0 && op.runs[cand[c]].climb_t < 30)
+				m++;
+		if (m) {
+			m = 0;
+			for (int c = 0; c < nc; c++)
+				if (op.runs[cand[c]].climb_t >= 0 && op.runs[cand[c]].climb_t < 30)
+					cand[m++] = cand[c];
+			nc = m;
+		}
+	}
+	if (pick < 0 && nc > 1 && !fleeing && ntg && random() < hunt) {
 		// players go to the fight: of the pieces that fit, one of those
 		// ending nearest an enemy (the quarter nearest)
 		static float d_end[4096];
@@ -1481,14 +3609,8 @@ static qboolean fl_choose(edict_t *self, int me)
 			vec3_t e;
 			op_origin(&r->f[r->n - 1], e);
 			float best = 1e9f;
-			for (int i = 0; i <= num_players; i++) {
-				edict_t *o = players[i];
-				if (!o || o == self || !o->inuse || o->solid == SOLID_NOT || o->health <= 0 || OnSameTeam(self, o))
-					continue;
-				float d = Distance(e, o->s.origin);
-				if (d < best)
-					best = d;
-			}
+			for (int i = 0; i < ntg; i++)
+				best = min(best, Distance(e, tg[i]));
 			d_end[c] = best;
 		}
 		// the quarter nearest: partial selection by a threshold
@@ -1503,6 +3625,62 @@ static qboolean fl_choose(edict_t *self, int me)
 			if (d_end[c] <= cut)
 				cand[m++] = cand[c];
 		nc = m > 0 ? m : nc;
+	}
+	if (role == OPR_HOLD && !push && pick < 0 && nc > 1) {
+		// a holder stays on its spot: the pieces where players stayed put
+		int m = 0;
+		for (int c = 0; c < nc; c++) {
+			const op_run_t *r = &op.runs[cand[c]];
+			float dx = r->f[r->n - 1].o[0] - r->f[0].o[0], dy = r->f[r->n - 1].o[1] - r->f[0].o[1];
+			if (dx * dx + dy * dy < 160 * 160)
+				cand[m++] = cand[c];
+		}
+		nc = m ? m : nc;
+	}
+	// players who got up stay up: upstairs 31% of their time, the bots 15%.
+	// Of the pieces that fit, those not taking it down, with the chance
+	// bot_stayup (snipers always)
+	if (pick < 0 && nc > 1 && !fleeing && !push) {
+		float stay = gi.cvar("bot_stayup", "0.6", 0)->value;
+		if (sniper)
+			stay = max(stay, 1.0f);
+		if (stay > 0 && random() < stay) {
+			int m = 0;
+			for (int c = 0; c < nc; c++) {
+				const op_run_t *r = &op.runs[cand[c]];
+				if (r->f[r->n - 1].o[2] >= self->s.origin[2] - 48)
+					m++;
+			}
+			if (m) {
+				m = 0;
+				for (int c = 0; c < nc; c++) {
+					const op_run_t *r = &op.runs[cand[c]];
+					if (r->f[r->n - 1].o[2] >= self->s.origin[2] - 48)
+						cand[m++] = cand[c];
+				}
+				nc = m;
+			}
+		}
+	}
+	if ((sniper || role == OPR_HOLD) && !push && pick < 0 && nc > 1) {
+		// and of the pieces that fit, the half ending highest (holders
+		// too: they take high ground over the way in)
+		static float z_end[4096];
+		float lo = 1e9f, hi = -1e9f;
+		for (int c = 0; c < nc && c < 4096; c++) {
+			const op_run_t *r = &op.runs[cand[c]];
+			z_end[c] = r->f[r->n - 1].o[2];
+			lo = min(lo, z_end[c]);
+			hi = max(hi, z_end[c]);
+		}
+		if (hi - lo > 32) {
+			float cut = lo + (hi - lo) * 0.5f;
+			int m = 0;
+			for (int c = 0; c < nc && c < 4096; c++)
+				if (z_end[c] >= cut)
+					cand[m++] = cand[c];
+			nc = m > 0 ? m : nc;
+		}
 	}
 	if (pick >= 0)
 		;
@@ -1538,7 +3716,7 @@ static qboolean fl_choose(edict_t *self, int me)
 	if (getenv("DN_OP"))    // DIFF temporary
 		gi.dprintf("DIFF %d c%d %.2f dj %d fast %d skill %.1f wc %d/%d\n", (int)level.framenum, me, op.runs[pick].diff, op.runs[pick].dj, op.runs[pick].fast, self->bot.skill.overall, op.runs[pick].wc, op_wclass(self));
 	op_bot[me].t0 = level.framenum;
-	op_bot[me].lost = 0;
+	op_bot[me].lost = op_bot[me].resync = 0;
 	op_bot[me].approach = walk;
 	op_bot[me].approach_until = level.framenum + 2 * HZ;
 	return true;
@@ -1562,6 +3740,8 @@ static qboolean fl_choose(edict_t *self, int me)
 #define PL_SEEN_COST    2.0f    // pieces' worth, for one ending in his sight
 
 static float *pl_cost;
+static int *pl_seen;     // the piece's end seen from him: 1/2 for no/yes, this plan (by pl_stamp2)
+static int *pl_stamp2;
 static int *pl_parent, *pl_depth, *pl_stamp, pl_round;
 
 typedef struct { float c; int i; } pl_item_t;
@@ -1612,12 +3792,20 @@ qboolean BOTLIB_PlanFlank(edict_t *self, edict_t *enemy)
 	int me = self - g_edicts;
 	if (me < 1 || me > MAX_CLIENTS || !op.cell_key || op.count <= op.nopen || !enemy)
 		return false;
+	// one plan a server frame: each is up to 1500 pieces expanded, and on
+	// the server they were the last 130-140 ms frames (11 Dec 2026)
+	static int planned_at = -1;
+	if (planned_at == level.framenum)
+		return false;
+	planned_at = level.framenum;
 	static int pl_alloc;
 	if (pl_alloc < op.count) {
 		free(pl_cost);
 		free(pl_parent);
 		free(pl_depth);
 		free(pl_stamp);
+		free(pl_seen);
+		free(pl_stamp2);
 		pl_cost = NULL;
 		pl_alloc = op.count;
 	}
@@ -1626,7 +3814,9 @@ qboolean BOTLIB_PlanFlank(edict_t *self, edict_t *enemy)
 		pl_parent = malloc(sizeof(int) * op.count);
 		pl_depth = malloc(sizeof(int) * op.count);
 		pl_stamp = calloc(op.count, sizeof(int));
-		if (!pl_cost || !pl_parent || !pl_depth || !pl_stamp)
+		pl_seen = malloc(sizeof(int) * op.count);
+		pl_stamp2 = calloc(op.count, sizeof(int));
+		if (!pl_cost || !pl_parent || !pl_depth || !pl_stamp || !pl_seen || !pl_stamp2)
 			return false;
 	}
 	pl_round++;
@@ -1675,7 +3865,8 @@ qboolean BOTLIB_PlanFlank(edict_t *self, edict_t *enemy)
 		float dz = d[2];
 		d[2] = 0;
 		float dist = VectorNormalize(d);
-		if (dist >= PL_NEAR && dist <= PL_FAR && fabsf(dz) < 200 && DotProduct(d, side) <= cos_flank && pl_sees(end, e)) {
+		if (dist >= PL_NEAR && dist <= PL_FAR && fabsf(dz) < 200 && DotProduct(d, side) <= cos_flank &&
+			(pl_stamp2[a] == pl_round ? pl_seen[a] == 2 : pl_sees(end, e))) {
 			goal = a;
 			break;
 		}
@@ -1689,9 +3880,17 @@ qboolean BOTLIB_PlanFlank(edict_t *self, edict_t *enemy)
 					const op_frame_t *s0 = &op.runs[b].f[0];
 					if (fabsf(s0->o[0] - end[0]) > PL_LINK_XY || fabsf(s0->o[1] - end[1]) > PL_LINK_XY || fabsf(s0->o[2] - end[2]) > PL_LINK_Z)
 						continue;
-					vec3_t bend;
-					op_origin(&op.runs[b].f[op.runs[b].n - 1], bend);
-					float c = it.c + 1 + (pl_sees(bend, e) ? PL_SEEN_COST : 0);
+					// reached as cheaply already: no trace (it was traced for
+					// every neighbour of every piece, tens of thousands a plan)
+					if (pl_stamp[b] == pl_round && pl_cost[b] <= it.c + 1)
+						continue;
+					if (pl_stamp2[b] != pl_round) {
+						vec3_t bend;
+						op_origin(&op.runs[b].f[op.runs[b].n - 1], bend);
+						pl_seen[b] = pl_sees(bend, e) ? 2 : 1;
+						pl_stamp2[b] = pl_round;
+					}
+					float c = it.c + 1 + (pl_seen[b] == 2 ? PL_SEEN_COST : 0);
 					if (pl_stamp[b] == pl_round && pl_cost[b] <= c)
 						continue;
 					if (hn >= (int)q_countof(heap) - 1)
@@ -1724,7 +3923,7 @@ qboolean BOTLIB_PlanFlank(edict_t *self, edict_t *enemy)
 	op_origin(&op.runs[op_bot[me].plan[0]].f[0], a0);
 	op_bot[me].run = op_bot[me].plan[0];
 	op_bot[me].t0 = level.framenum;
-	op_bot[me].lost = 0;
+	op_bot[me].lost = op_bot[me].resync = 0;
 	op_bot[me].approach = fabsf(a0[0] - self->s.origin[0]) > FL_START_XY / 2 || fabsf(a0[1] - self->s.origin[1]) > FL_START_XY / 2;
 	op_bot[me].approach_until = level.framenum + 2 * HZ;
 	if (getenv("DN_SEE"))   // SEE temporary
@@ -1790,6 +3989,12 @@ static qboolean op_active(edict_t *self, int me)
 			return false;
 	}
 
+	if (!op_bot[me].push_from && op_push(self, me) && !self->bot.see_enemies) {
+		op_let_go(self, me, "push");    // holding or wandering: go now
+		op_bot[me].retry_at = 0;
+		return false;
+	}
+
 	const op_run_t *r = &op.runs[op_bot[me].run];
 	if (op_bot[me].approach) {
 		// walking to the piece's start: there, it begins; held up, given up
@@ -1819,7 +4024,7 @@ static qboolean op_active(edict_t *self, int me)
 			op_origin(&op.runs[nx].f[0], a0);
 			op_bot[me].run = nx;
 			op_bot[me].t0 = level.framenum;
-			op_bot[me].lost = 0;
+			op_bot[me].lost = op_bot[me].resync = 0;
 			op_bot[me].approach = fabsf(a0[0] - self->s.origin[0]) > FL_START_XY / 2 || fabsf(a0[1] - self->s.origin[1]) > FL_START_XY / 2;
 			op_bot[me].approach_until = level.framenum + 2 * HZ;
 			return true;
@@ -1853,15 +4058,54 @@ static qboolean op_active(edict_t *self, int me)
 		VectorAdd(at, sh, at);
 	}
 	float off = Distance(at, self->s.origin);
+	// behind the player's track on the way to his climb: waited for, not
+	// let go. The piece runs by the clock, and a bot a little slower than
+	// him came up to the jump off his track - 61 of the climbing pieces let
+	// go before the climb were "lost" or "gone" within a second of it.
+	// The track's clock is set back to where the bot is on it (2 s at most
+	// a piece), on the ground, before the jump
+	if (r->climb_t >= 0 && t >= r->climb_t - 15 && t <= r->climb_t && off > 32 && self->groundentity &&
+		op_bot[me].resync < 20 && gi.cvar("bot_climbsync", "1", 0)->value > 0) {
+		int best = t;
+		float bd = off;
+		for (int k = max(0, t - 15); k < t; k++) {
+			vec3_t ak, sh;
+			op_origin(&r->f[k], ak);
+			op_shift(self, me, k, sh);
+			VectorAdd(ak, sh, ak);
+			float dk = Distance(ak, self->s.origin);
+			if (dk < bd) {
+				bd = dk;
+				best = k;
+			}
+		}
+		if (best < t && bd < off * 0.7f) {
+			op_bot[me].resync += t - best;
+			op_bot[me].t0 += (t - best) * HZ / 10;
+			t = best;
+			op_origin(&r->f[t], at);
+			vec3_t sh;
+			op_shift(self, me, t, sh);
+			VectorAdd(at, sh, at);
+			off = bd;
+			op_bot[me].lost = 0;
+		}
+	}
 	if (getenv("DN_OP"))    // OP temporary
 		gi.dprintf("OPF %d c%d run %d t %d off %.0f gnd %d rgnd %d speed %.0f\n", (int)level.framenum, me, op_bot[me].run, t, off, self->groundentity != NULL, r->f[t].flags & 1, VectorLength(tv(self->velocity[0], self->velocity[1], 0)));
 	if (off > OP_GONE) {
 		op_let_go(self, me, "gone");
+		op_climb_handoff(self, me, r, t);
 		return false;
 	}
 	op_bot[me].lost = off > OP_LOST ? op_bot[me].lost + 1 : 0;
 	if (op_bot[me].lost >= OP_LOST_FRAMES) {
 		op_let_go(self, me, "lost");
+		op_climb_handoff(self, me, r, t);
+		return false;
+	}
+	if (op_ledge(self, r, t)) {
+		op_let_go(self, me, "ledge");
 		return false;
 	}
 	return true;
@@ -1974,6 +4218,8 @@ static void op_track(edict_t *self, const op_run_t *r, int t, int k, const vec3_
 		bot_track = gi.cvar("bot_track", "2", 0);
 	if (bot_track->value <= 0 || k == t)
 		return;
+	if (BOTLIB_RealKeys(self))
+		return;     // the keys alone (BOTLIB_OpeningRun): no velocity set here
 	const op_frame_t *ft = &r->f[t], *fk = &r->f[k];
 	float g = sv_gravity ? sv_gravity->value : 800;
 	float off_xy = sqrtf((pt[0] - self->s.origin[0]) * (pt[0] - self->s.origin[0]) + (pt[1] - self->s.origin[1]) * (pt[1] - self->s.origin[1]));
@@ -2271,13 +4517,15 @@ void BOTLIB_OpeningRun(edict_t *self, bot_input_t *bi, usercmd_t *ucmd)
 		float dist = VectorNormalize(to);
 		VectorScale(to, dist < 64 ? 150 : 300, vd);
 		float keys = BOTLIB_BestPush(v, vd, self->groundentity != NULL, wish);
+		op_bot[me].view_src = 4;
 		float want = RAD2DEG(atan2f(to[1], to[0]));
 		float turn = anglemod(want - bi->viewangles[YAW] + 180) - 180;
 		turn = turn > 40 ? 40 : turn < -40 ? -40 : turn;
 		bi->viewangles[YAW] = anglemod(bi->viewangles[YAW] + turn);
 		bi->viewangles[PITCH] = 0;
+		BOTLIB_ViewWatch(self, bi, NULL);
 		ucmd->angles[YAW] = ANGLE2SHORT(bi->viewangles[YAW]);
-		ucmd->angles[PITCH] = 0;
+		ucmd->angles[PITCH] = ANGLE2SHORT(bi->viewangles[PITCH]);
 		vec3_t angles = { 0, bi->viewangles[YAW], 0 }, forward, right;
 		AngleVectors(angles, forward, right, NULL);
 		ucmd->forwardmove = keys * DotProduct(wish, forward);
@@ -2293,9 +4541,11 @@ void BOTLIB_OpeningRun(edict_t *self, bot_input_t *bi, usercmd_t *ucmd)
 		// an opening kept through a fight: the bot library's aim stays,
 		// the feet are his (the keys are worked out from the view below)
 		op_bot[me].view_run = -1;
+		op_bot[me].view_src = 5;
 	} else if (op_bot[me].plan_n && op_bot[me].plan_i == op_bot[me].plan_n - 1) {
 		vec3_t d, ang;
 		VectorSubtract(op_bot[me].plan_look, self->s.origin, d);
+		op_bot[me].view_src = 3;
 		vectoangles(d, ang);
 		float turn = anglemod(ang[YAW] - bi->viewangles[YAW] + 180) - 180;
 		turn = turn > 40 ? 40 : turn < -40 ? -40 : turn;
@@ -2304,15 +4554,18 @@ void BOTLIB_OpeningRun(edict_t *self, bot_input_t *bi, usercmd_t *ucmd)
 	} else if (op_heard(self, hear_ang)) {
 		// his feet, but its eyes on the steps it hears (op_heard); his view
 		// blended back in after
+		op_bot[me].view_src = 2;
 		float turn = anglemod(hear_ang[YAW] - bi->viewangles[YAW] + 180) - 180;
-		turn = turn > 30 ? 30 : turn < -30 ? -30 : turn;
-		bi->viewangles[YAW] = anglemod(bi->viewangles[YAW] + turn * 0.5f);
+		turn *= 0.8f;
+		turn = turn > 90 ? 90 : turn < -90 ? -90 : turn;
+		bi->viewangles[YAW] = anglemod(bi->viewangles[YAW] + turn);
 		float p0 = bi->viewangles[PITCH] > 180 ? bi->viewangles[PITCH] - 360 : bi->viewangles[PITCH];
 		bi->viewangles[PITCH] = p0 + (hear_ang[PITCH] - p0) * 0.5f;
 		op_bot[me].view_run = -1;
 	} else {
 		// his view - from the bot's own, blended in: a piece taken up
 		// does not snap the view round to where he looked
+		op_bot[me].view_src = 1;
 		if (op_bot[me].view_run != op_bot[me].run || op_bot[me].view_t0 != op_bot[me].t0) {
 			op_bot[me].view_run = op_bot[me].run;
 			op_bot[me].view_t0 = op_bot[me].t0;
@@ -2324,7 +4577,29 @@ void BOTLIB_OpeningRun(edict_t *self, bot_input_t *bi, usercmd_t *ucmd)
 		op_bot[me].view_dpitch *= 0.55f;
 		bi->viewangles[YAW] = anglemod(fk->yaw * 0.1f + op_bot[me].view_dyaw);
 		bi->viewangles[PITCH] = fk->pitch * 0.1f + op_bot[me].view_dpitch;
+		// turned part way to where the enemy comes from this round: his
+		// view was for wherever they came from in his
+		vec3_t threat;
+		float tw;
+		if (tv_view(self, threat, &tw)) {
+			vec3_t va = { bi->viewangles[PITCH], bi->viewangles[YAW], 0 };
+			tv_mix(va, threat, tw);
+			bi->viewangles[YAW] = anglemod(va[YAW]);
+			bi->viewangles[PITCH] = va[PITCH];
+		}
+		// and toward a man heard or lost from sight lately (km_look)
+		vec3_t known;
+		float kw;
+		if (km_look(self, known, &kw)) {
+			vec3_t va = { bi->viewangles[PITCH], bi->viewangles[YAW], 0 };
+			tv_mix(va, known, kw);
+			bi->viewangles[YAW] = anglemod(va[YAW]);
+			bi->viewangles[PITCH] = va[PITCH];
+		}
 	}
+	if (op_bot[me].view_src != 5)
+		BOTLIB_ViewOffWall(self, bi, NULL);
+	BOTLIB_ViewWatch(self, bi, NULL);
 	ucmd->angles[YAW] = ANGLE2SHORT(bi->viewangles[YAW]);
 	ucmd->angles[PITCH] = ANGLE2SHORT(bi->viewangles[PITCH]);
 
@@ -2334,7 +4609,7 @@ void BOTLIB_OpeningRun(edict_t *self, bot_input_t *bi, usercmd_t *ucmd)
 	// keys pulling back as well overshot, and the bot shook (acceleration
 	// turning about in 46% of frames in a piece, players' 25%)
 	if (gi.cvar("bot_track", "2", 0)->value >= 2 && gi.cvar("bot_track_smooth", "1", 0)->value > 0 &&
-		!(self->groundentity && gi.cvar("bot_groundphysics", "1", 0)->value > 0))
+		!(self->groundentity && gi.cvar("bot_groundphysics", "1", 0)->value > 0) && !BOTLIB_RealKeys(self))
 		VectorClear(back);
 	float bl = VectorLength(back);
 	if (bl > OP_CATCH_MAX)
@@ -2394,4 +4669,30 @@ qboolean BOTLIB_OpeningPulse(edict_t *self)
 {
 	int me = self - g_edicts;
 	return me >= 1 && me <= MAX_CLIENTS && op_pulse_at[me] == level.framenum + 1 && BOTLIB_OpeningActive(self);
+}
+
+// FALL temporary: what a bot was doing when it took falling damage
+int BOTLIB_FallWhy(int me);
+void BOTLIB_FallNote(edict_t *self, int damage)
+{
+	if (!getenv("DN_OP"))
+		return;
+	int me = self - g_edicts;
+	if (me < 1 || me > MAX_CLIENTS)
+		return;
+	int cur = self->bot.current_node, nxt = self->bot.next_node, lt = -1;
+	float cz = 0, nz = 0;
+	if (cur >= 0 && cur < numnodes) {
+		cz = nodes[cur].origin[2];
+		for (int i = 0; i < nodes[cur].num_links; i++)
+			if (nodes[cur].links[i].targetNode == nxt)
+				lt = nodes[cur].links[i].targetNodeType;
+	}
+	if (nxt >= 0 && nxt < numnodes)
+		nz = nodes[nxt].origin[2];
+	vec3_t fl;
+	gi.dprintf("FALL %d c%d dmg %d at %.0f %.0f %.0f op %d run %d t %d mv %d state %d cur %d (z %.0f) nxt %d (z %.0f) link %d see %d flee %d ledge %d perch %d hp %d guard %d\n",
+		(int)level.framenum, me, damage, self->s.origin[0], self->s.origin[1], self->s.origin[2],
+		BOTLIB_OpeningActive(self), op_bot[me].run, op_bot[me].run >= 0 ? op_time(op_bot[me].t0) : -1, BOTLIB_MoveBusy(self), self->bot.state,
+		cur, cz, nxt, nz, lt, self->bot.see_enemies, BOTLIB_FleeFrom(self, fl), op_bot[me].ledge_until > level.framenum, op_bot[me].perch_until > level.framenum, self->health, BOTLIB_FallWhy(me));
 }

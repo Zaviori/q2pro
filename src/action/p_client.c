@@ -4269,6 +4269,35 @@ void ClientThink(edict_t * ent, usercmd_t * ucmd)
 			ent->velocity[i] = pm.s.velocity[i] * 0.125;
 		}
 
+		// CMDLOG temporary: a human's every command, to time the players'
+		// double jumps by (`set cmdlog 1`; written to cmdlog.txt in the game dir)
+		{
+			static cvar_t *cmdlog;
+			static FILE *cmdlog_f;
+			if (!cmdlog)
+				cmdlog = gi.cvar("cmdlog", "0", 0);
+			if (cmdlog->value > 0 && !ent->is_bot) {
+				if (!cmdlog_f) {
+					char path[MAX_OSPATH];
+					cvar_t *gd = gi.cvar("game", "action", 0);
+					Q_snprintf(path, sizeof(path), "%s/cmdlog.txt", gd->string[0] ? gd->string : "action");
+					cmdlog_f = fopen(path, "a");
+				}
+				if (cmdlog_f) {
+					// frame msec  upmove fwd side buttons yaw pitch  ground before/after  pm_flags  origin  velocity
+					fprintf(cmdlog_f, "C %d %s %d %d %d %d %d %d %.1f %.1f %d %d %d %.1f %.1f %.1f %.1f %.1f %.1f %s\n",
+						(int)level.framenum, ent->client->pers.netname, (int)(ent - g_edicts), ucmd->msec, ucmd->upmove, ucmd->forwardmove, ucmd->sidemove, ucmd->buttons,
+						SHORT2ANGLE(ucmd->angles[YAW]) + SHORT2ANGLE(client->ps.pmove.delta_angles[YAW]),
+						SHORT2ANGLE(ucmd->angles[PITCH]) + SHORT2ANGLE(client->ps.pmove.delta_angles[PITCH]),
+						ent->groundentity != NULL, pm.groundentity != NULL, pm.s.pm_flags,
+						ent->s.origin[0], ent->s.origin[1], ent->s.origin[2], ent->velocity[0], ent->velocity[1], ent->velocity[2], level.mapname);
+					fflush(cmdlog_f);
+				}
+			} else if (cmdlog_f && cmdlog->value <= 0) {
+				fclose(cmdlog_f);
+				cmdlog_f = NULL;
+			}
+		}
 		if( ! client->leg_damage && ent->groundentity && ! pm.groundentity && pm.cmd.upmove >= 10 && pm.waterlevel == 0 )
 			ent->client->jumping = 1;
 

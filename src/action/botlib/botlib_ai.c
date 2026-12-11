@@ -1,8 +1,33 @@
 #include "../g_local.h"
 #include "../acesrc/acebot.h"
 #include "botlib.h"
+int canFire(edict_t *ent);	// p_view.c
+// PROF temporary: time per stage of the bots' think, summed over a frame
+#include <time.h>
+double dn_prof[24];
+static double dn_now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1e3 + t.tv_nsec / 1e6; }
+#define PROF(i, stmt) do { double _t = dn_now(); stmt; dn_prof[i] += dn_now() - _t; } while (0)
 static qboolean bot_reacting[MAX_CLIENTS + 1];   // AIM temporary
 // the fire changes for one team only, given DN_AB (an A/B test)   // ABTEST temporary
+/*
+ * "bot_realkeys": the bots move by their keys alone, as a player's client
+ * does - no velocity set or added by hand anywhere: no launch aimed at a
+ * landing, no second kick in the air, no air steering past what the keys
+ * give, no jump boosts, ladder speeds or braking (11 Dec 2026; before it
+ * 3.7% of bot frames had their velocity set). DN_RK=<team>: that team
+ * only (A/B, temporary).
+ */
+qboolean BOTLIB_RealKeys(edict_t *self)
+{
+	static cvar_t *rk;
+	if (!rk)
+		rk = gi.cvar("bot_realkeys", "1", 0);
+	if (rk->value <= 0)
+		return false;
+	const char *ab = getenv("DN_RK");
+	return !ab || (self->client && self->client->resp.team == atoi(ab));
+}
+
 qboolean BOTLIB_FireAB(edict_t *self)
 {
 	const char *ab = getenv("DN_AB");
@@ -22,6 +47,13 @@ static float aim_err_now(edict_t *self)
 	return RAD2DEG(acosf(Q_clipf(DotProduct(fwd, to), -1, 1)));
 }
 static qboolean BOTLIB_Reacting(edict_t *e) { int m = e - g_edicts; return m >= 1 && m <= MAX_CLIENTS && bot_reacting[m]; }
+
+// a sniper rifle in hand, through the scope
+static qboolean bot_sniper_zoomed(edict_t *ent)
+{
+	return ent->client && ent->client->weapon && ent->client->weapon->typeNum == SNIPER_NUM &&
+		ent->client->resp.sniper_mode != SNIPER_1X && gi.cvar("bot_sniperaim", "1", 0)->value > 0;
+}
 
 void BOTLIB_Init(edict_t* self)
 {
@@ -563,6 +595,24 @@ static void BOTLIB_Hop(edict_t *ent, bot_input_t *bi, usercmd_t *ucmd, qboolean 
 // A jump or a ladder of the players' (botlib_moves.c) with an enemy in
 // sight: the move has the feet, the aim stays on him - the move turns the
 // view its own way, so its keys are turned back to the aim's
+// fought crouched and still, fire held in the air: the M4 and MP5, and
+// a pistol past bot_pistolcrouch (300) units - the pistol's spread is six
+// times its base on the run and 0.65 crouched, and bots fired it running
+// (a fifth of their pistol shots at a man in sight went into the ground
+// around him, most at 1000 units and further)
+static qboolean bot_crouchgun(edict_t *ent)
+{
+	int tn = ent->client && ent->client->weapon ? ent->client->weapon->typeNum : 0;
+	if (tn == M4_NUM || tn == MP5_NUM)
+		return true;
+	if (tn != MK23_NUM && tn != DUAL_NUM)
+		return false;
+	float d = gi.cvar("bot_pistolcrouch", "300", 0)->value;
+	if (d <= 0)
+		return false;
+	return !ent->enemy || !ent->enemy->inuse || Distance(ent->s.origin, ent->enemy->s.origin) > d;
+}
+
 static qboolean BOTLIB_MoveRunAimed(edict_t *ent, bot_input_t *bi, usercmd_t *ucmd)
 {
 	vec3_t aim;
@@ -590,6 +640,7 @@ static qboolean BOTLIB_MoveRunAimed(edict_t *ent, bot_input_t *bi, usercmd_t *uc
 	return true;
 }
 
+static qboolean dn_fightrun(edict_t *ent, bot_input_t *bi, usercmd_t *ucmd) { qboolean r; PROF(21, r = BOTLIB_FightRun(ent, bi, ucmd)); return r; }
 void BOTLIB_BotInputToUserCommand(edict_t* ent, bot_input_t* bi, usercmd_t* ucmd, vec3_t delta_angles, int time)
 {
 	vec3_t angles, forward, right;
@@ -637,6 +688,47 @@ void BOTLIB_BotInputToUserCommand(edict_t* ent, bot_input_t* bi, usercmd_t* ucmd
 		int me_ = ent - g_edicts;     // AIM temporary
 		if (me_ >= 1 && me_ <= MAX_CLIENTS)
 			bot_reacting[me_] = reacting;
+	}
+	// an empty gun with a spare magazine: let go of the trigger and reload.
+	// The game drops a reload while the trigger is held (the weapon stays
+	// FIRING, clicking), and BOTLIB_Reload only runs every 2 s, so a bot
+	// with a held M4 trigger stood clicking a whole fight. (The hand cannon
+	// is left out: canFire wants both barrels, single mode fires on one.)
+	{
+		static int empty_since[MAX_CLIENTS + 1];	// EMPTY temporary
+		int me = ent - g_edicts;
+		qboolean empty = false;
+		if (ent->client->weapon && ent->client->curr_weap != HC_NUM && IS_ALIVE(ent) &&
+			!(teamplay->value && lights_camera_action > 0)) {
+			int t = ent->client->curr_weap;
+			if ((t == MK23_NUM || t == DUAL_NUM || t == MP5_NUM || t == M4_NUM ||
+				 t == M3_NUM || t == SNIPER_NUM) && !canFire(ent) &&
+				ent->client->weaponstate != WEAPON_RELOADING &&
+				ent->client->weapon->ammo &&
+				ent->client->inventory[ITEM_INDEX(FindItem(ent->client->weapon->ammo))] > 0) {
+				empty = true;
+				if (gi.cvar("bot_emptyreload", "1", 0)->value) {
+					bi->actionflags &= ~ACTION_ATTACK;
+					if (ent->client->reload_attempts <= 0) {
+						ent->bot.last_weapon_reload_time = 0;
+						BOTLIB_Reload(ent);
+					}
+				}
+			}
+		}
+		if (me >= 1 && me <= MAX_CLIENTS) {
+			if (empty && !empty_since[me])
+				empty_since[me] = level.framenum;
+			if (empty && empty_since[me] && level.framenum - empty_since[me] == 10 && getenv("DN_POS"))
+				Com_Printf("EMPTYLONG %s w%d ws%d ra%d band%d/%d rds%d last%d\n", ent->client->pers.netname, ent->client->curr_weap,
+					ent->client->weaponstate, ent->client->reload_attempts, ent->client->bandaging, ent->client->bandage_stopped,
+					ent->client->m4_rds, ent->bot.last_weapon_reload_time - level.framenum);
+			else if (!empty && empty_since[me]) {
+				if (getenv("DN_POS"))
+					Com_Printf("EMPTY %s %d %d\n", ent->client->pers.netname, ent->client->curr_weap, level.framenum - empty_since[me]);
+				empty_since[me] = 0;
+			}
+		}
 	}
 	qboolean fired = (bi->actionflags & ACTION_ATTACK) != 0;
 	if (bi->actionflags & ACTION_ATTACK) ucmd->buttons |= BUTTON_ATTACK;
@@ -729,9 +821,11 @@ void BOTLIB_BotInputToUserCommand(edict_t* ent, bot_input_t* bi, usercmd_t* ucmd
 		// Kill velocity
 		bi->actionflags = 0;
 		bi->speed = 0;
-		ent->velocity[0] *= 0.9;
-		ent->velocity[1] *= 0.9;
-		ent->velocity[2] *= 0.9;
+		if (!BOTLIB_RealKeys(ent)) {	// (keys off: the ground's friction stops it)
+			ent->velocity[0] *= 0.9;
+			ent->velocity[1] *= 0.9;
+			ent->velocity[2] *= 0.9;
+		}
 
 		return;
 	}
@@ -795,6 +889,11 @@ void BOTLIB_BotInputToUserCommand(edict_t* ent, bot_input_t* bi, usercmd_t* ucmd
 		else
 			bi->actionflags &= ~ACTION_HOLDJUMP;
 	}
+	// an M4 or MP5 with a man in sight: no jumping (the crouch below); the
+	// bot library's dodge jumps still went off, with their velocity boost
+	if (ent->bot.see_enemies && ent->enemy && bot_crouchgun(ent) &&
+		BOTLIB_SkillLevel(ent) > 3 && gi.cvar("bot_riflecrouch", "1", 0)->value > 0)
+		bi->actionflags &= ~(ACTION_JUMP | ACTION_BOXJUMP);
 	if (bi->actionflags & ACTION_JUMP && ent->client->leg_damage == 0) // Initiate jump if no leg damage
 	{
 		// Slow down
@@ -805,7 +904,7 @@ void BOTLIB_BotInputToUserCommand(edict_t* ent, bot_input_t* bi, usercmd_t* ucmd
 		//bi->actionflags &= ~ACTION_JUMP;
 		//bi->actionflags |= ACTION_HOLDJUMP;
 		ucmd->upmove = SPEED_RUN;
-		if (ent->groundentity) // Give a slight boost if on ground
+		if (ent->groundentity && !BOTLIB_RealKeys(ent)) // Give a slight boost if on ground
 			ent->velocity[2] += 50;
 
 		ucmd->forwardmove = SPEED_RUN;
@@ -820,7 +919,7 @@ void BOTLIB_BotInputToUserCommand(edict_t* ent, bot_input_t* bi, usercmd_t* ucmd
 		//bi->actionflags &= ~ACTION_JUMP;
 		//bi->actionflags |= ACTION_HOLDJUMP;
 		ucmd->upmove = SPEED_RUN;
-		if (ent->groundentity) // Give a slight boost if on ground
+		if (ent->groundentity && !BOTLIB_RealKeys(ent)) // Give a slight boost if on ground
 			ent->velocity[2] += 325; // 400
 
 		ucmd->forwardmove = SPEED_RUN;
@@ -857,10 +956,12 @@ void BOTLIB_BotInputToUserCommand(edict_t* ent, bot_input_t* bi, usercmd_t* ucmd
 		ucmd->upmove = -SPEED_WALK; // crouch
 
 		// Slow turning speed
+		if (!BOTLIB_RealKeys(ent)) {	// (keys: the ladder's own movement)
 		ent->velocity[0] *= 0.25;
 		ent->velocity[1] *= 0.25;
 
 		ent->velocity[2] = -100; // Slow decent
+		}
 
 		//Com_Printf("%s %s ladder down\n", __func__, ent->client->pers.netname);
 
@@ -903,11 +1004,13 @@ void BOTLIB_BotInputToUserCommand(edict_t* ent, bot_input_t* bi, usercmd_t* ucmd
 		ucmd->upmove = SPEED_RUN; // jump/move up
 
 		// Slow turning speed
+		if (!BOTLIB_RealKeys(ent)) {	// (keys: the ladder's own movement)
 		ent->velocity[0] *= 0.25;
 		ent->velocity[1] *= 0.25;
 
 		// Go up
 		ent->velocity[2] = 200; // Slow upward movement
+		}
 
 		/*
 		// Check if touching ladder with an overly large hitbox
@@ -940,17 +1043,127 @@ void BOTLIB_BotInputToUserCommand(edict_t* ent, bot_input_t* bi, usercmd_t* ucmd
 
 
 	if (opening)
-		BOTLIB_OpeningRun(ent, bi, ucmd);
+		PROF(18, BOTLIB_OpeningRun(ent, bi, ucmd));
 	else if (special_move && BOTLIB_MoveRunAimed(ent, bi, ucmd))
 		;
-	else if (ent->bot.see_enemies && ent->enemy && !(bi->actionflags & (ACTION_JUMPPAD | ACTION_BOXJUMP)) && BOTLIB_FightRun(ent, bi, ucmd))
+	else if (ent->bot.see_enemies && ent->enemy && !(bi->actionflags & (ACTION_JUMPPAD | ACTION_BOXJUMP)) && dn_fightrun(ent, bi, ucmd))
 		;       // the fight: a player's feet under botlib's aim
 	else {
 		if (!ent->bot.see_enemies)
 			BOTLIB_FightDone(ent);
-		BOTLIB_Hop(ent, bi, ucmd, fired);
-		BOTLIB_LookField(ent, bi, ucmd);        // looking where the players look
+		PROF(19, BOTLIB_Hop(ent, bi, ucmd, fired));
+		PROF(20, BOTLIB_LookField(ent, bi, ucmd));        // looking where the players look
+		if (BOTLIB_RoofHold(ent))
+			ucmd->forwardmove = ucmd->sidemove = ucmd->upmove = 0;   // holding on a roof
+		BOTLIB_ViewOffWall(ent, bi, ucmd);                      // not at a wall
+		BOTLIB_ViewWatch(ent, bi, ucmd);                        // nor its back to a man it just saw
+		ucmd->angles[YAW] = ANGLE2SHORT(bi->viewangles[YAW]);
+		ucmd->angles[PITCH] = ANGLE2SHORT(bi->viewangles[PITCH]);
 		BOTLIB_CrouchField(ent, ucmd);          // and crouched where they crouch
+	}
+
+	// an M4 or MP5 in a fight: down into a crouch and no shot in the air,
+	// as players fight with them - crouched in 73% of their rifle shot
+	// frames, in the air in 6% (64 gangsta demos); the bots, taking the
+	// jumps of the players' fight pieces and openings while botlib fired,
+	// were crouched in 26% and in the air in 23% (11 Dec 2026). The crouch
+	// is chosen once a fight ("bot_riflecrouch" x a chance by skill: 0.65
+	// at 0, 1 from 5 up), the held fire in the air over skill 3
+	BOTLIB_BurstTick(ent, bi, ucmd);     // at range: bursts, then cover
+	if (BOTLIB_OpenFireHold(ent)) {      // running its opening on: half the magazine kept
+		ucmd->buttons &= ~BUTTON_ATTACK;
+		bi->actionflags &= ~ACTION_ATTACK;
+	}
+	{
+		static int rc_fight_at[MAX_CLIENTS + 1];
+		static qboolean rc_crouch[MAX_CLIENTS + 1];
+		int me = ent - g_edicts;
+		// a rifle bot with a man in sight in a nav jump: let go of it on
+		// the ground (the fight first, crouched), hold the fire in the air
+		// (it shot through its jumps: 50 of 550 rifle shot frames)
+		if (bot_crouchgun(ent) && special_move && ent->bot.see_enemies && ent->enemy && IS_ALIVE(ent) &&
+			BOTLIB_SkillLevel(ent) > 3 && gi.cvar("bot_riflecrouch", "1", 0)->value > 0) {
+			if (!ent->groundentity) {
+				ucmd->buttons &= ~BUTTON_ATTACK;
+				bi->actionflags &= ~ACTION_ATTACK;
+			} else if (BOTLIB_MoveYield(ent))
+				special_move = false;
+		}
+		// (with leg damage too - it stops a jump, not a crouch - and for a
+		// shot at where he was, out of sight: half the bots' standing rifle
+		// shots were one or the other)
+		// a pistol far off: only with the aim on his body. Past 1000 units
+		// its spread is wider than him, and the shots aimed a degree off
+		// went into the floor round him (most of the bots' pistol shots
+		// into the ground with him in sight)
+		if ((ucmd->buttons & BUTTON_ATTACK) && ent->enemy && ent->enemy->inuse && ent->bot.see_enemies &&
+			ent->client->weapon && (ent->client->weapon->typeNum == MK23_NUM || ent->client->weapon->typeNum == DUAL_NUM)) {
+			float far = gi.cvar("bot_pistolrange", "1000", 0)->value;
+			vec3_t eye = { ent->s.origin[0], ent->s.origin[1], ent->s.origin[2] + ent->viewheight }, chest, d, ang;
+			VectorCopy(ent->enemy->s.origin, chest);
+			chest[2] += 8;
+			VectorSubtract(chest, eye, d);
+			float dist = VectorLength(d);
+			if (far > 0 && dist > far) {
+				vectoangles(d, ang);
+				float ap = ang[PITCH] > 180 ? ang[PITCH] - 360 : ang[PITCH];
+				float vp = ent->client->v_angle[PITCH] > 180 ? ent->client->v_angle[PITCH] - 360 : ent->client->v_angle[PITCH];
+				float ey = fabsf(anglemod(ent->client->v_angle[YAW] - ang[YAW] + 180) - 180), ep = fabsf(vp - ap);
+				float body = RAD2DEG(atanf(14 / dist));
+				if (ey > body || ep > body) {
+					ucmd->buttons &= ~BUTTON_ATTACK;
+					bi->actionflags &= ~ACTION_ATTACK;
+				}
+			}
+		}
+		if (me >= 1 && me <= MAX_CLIENTS && bot_crouchgun(ent) && !BOTLIB_CoverActive(ent) && !BOTLIB_OpeningActive(ent) &&
+			((ent->bot.see_enemies && ent->enemy) || (ucmd->buttons & BUTTON_ATTACK)) &&
+			IS_ALIVE(ent) && ent->waterlevel <= 1 && !special_move) {
+			float sk = BOTLIB_SkillLevel(ent);
+			if (level.framenum - rc_fight_at[me] > 2 * HZ)
+				rc_crouch[me] = random() < gi.cvar("bot_riflecrouch", "1", 0)->value * Q_clipf(0.65f + 0.07f * sk, 0, 1);
+			if (sk >= 5 && gi.cvar("bot_riflecrouch", "1", 0)->value >= 1)
+				rc_crouch[me] = true;   // the good ones every time (players: 99%, but over a ledge)
+			rc_fight_at[me] = level.framenum;
+			if (!ent->groundentity && sk > 3 && gi.cvar("bot_rifleair", "1", 0)->value > 0) {
+				ucmd->buttons &= ~BUTTON_ATTACK;    // in the air: wait for the ground
+				bi->actionflags &= ~ACTION_ATTACK;
+			}
+			if (rc_crouch[me]) {
+				// up only to shoot over a ledge: him seen from a standing
+				// eye and not from a crouched one
+				vec3_t eye_lo, eye_hi, at;
+				VectorCopy(ent->s.origin, eye_lo);
+				VectorCopy(ent->s.origin, eye_hi);
+				eye_lo[2] += 8;
+				eye_hi[2] += 22;
+				if (ent->enemy)
+					VectorCopy(ent->enemy->s.origin, at);
+				else
+					VectorCopy(eye_hi, at);
+				at[2] += 16;
+				qboolean over_ledge = false;
+				trace_t lo = { .fraction = 1 };
+				if (ent->enemy)
+					lo = gi.trace(eye_lo, NULL, NULL, at, ent, MASK_SHOT & ~CONTENTS_MONSTER);
+				if (lo.fraction < 1 && lo.ent != ent->enemy) {
+					trace_t hi = gi.trace(eye_hi, NULL, NULL, at, ent, MASK_SHOT & ~CONTENTS_MONSTER);
+					over_ledge = hi.fraction == 1 || hi.ent == ent->enemy;
+				}
+				if (!over_ledge && (ent->groundentity || ucmd->upmove > 0)) {
+					ucmd->upmove = -SPEED_RUN;  // (no jump: down)
+					// down first, then the shot: players are crouched when
+					// they fire (the bots fired the frame they went down)
+					if (ent->groundentity && !(ent->client->ps.pmove.pm_flags & PMF_DUCKED) && sk >= 5) {
+						ucmd->buttons &= ~BUTTON_ATTACK;
+						bi->actionflags &= ~ACTION_ATTACK;
+					}
+				}
+			}
+			if (getenv("DN_RC"))	// RC temporary
+				gi.dprintf("RC %d c%d fire %d gnd %d crouch %d up %d ducked %d vh %d sk %.1f\n", (int)level.framenum, me, (ucmd->buttons & BUTTON_ATTACK) != 0, ent->groundentity != NULL, rc_crouch[me], ucmd->upmove,
+					(ent->client->ps.pmove.pm_flags & PMF_DUCKED) != 0, ent->viewheight, sk);
+		}
 	}
 
 	// a hand at rest: a correction of under "bot_aimhold" degrees is not
@@ -961,6 +1174,11 @@ void BOTLIB_BotInputToUserCommand(edict_t* ent, bot_input_t* bi, usercmd_t* ucmd
 		static int held_at[MAX_CLIENTS + 1];
 		int me = ent - g_edicts;
 		float hold = gi.cvar("bot_aimhold", "2.5", 0)->value;
+		// a sniper through the scope steadies on him: no correction left
+		// undone past a quarter of his width (2.5 degrees is two bodies at
+		// 1000; the bots' sniper shots landed on him 9% of the time)
+		if (bot_sniper_zoomed(ent) && ent->enemy)
+			hold = min(hold, RAD2DEG(atanf(8 / max(Distance(ent->s.origin, ent->enemy->s.origin), 64.0f))));
 		if (me >= 1 && me <= MAX_CLIENTS) {
 			if (ent->bot.see_enemies && hold > 0 && held_at[me] == level.framenum - 1 &&
 				fabsf(anglemod(bi->viewangles[YAW] - held_yaw[me] + 180) - 180) < hold &&
@@ -985,6 +1203,8 @@ void BOTLIB_BotInputToUserCommand(edict_t* ent, bot_input_t* bi, usercmd_t* ucmd
 		// 36-18 - it swept the aim over him)
 		// - only steadier over skill 7: 0.4 of it at 10 (the best bots missed)
 		float sd = gi.cvar("bot_aimjitter", "1", 0)->value * (1 - 0.2f * max(BOTLIB_SkillLevel(ent) - 7, 0));
+		if (bot_sniper_zoomed(ent))
+			sd *= 0.5f;     // the scope halves the hand's sweep
 		if (sd > 0) {
 			// a slow drift, not new noise each frame: the aim pulled each
 			// frame's kick back the next, and the view shook (turning back
@@ -1069,7 +1289,7 @@ void BOTLIB_BotInputToUserCommand(edict_t* ent, bot_input_t* bi, usercmd_t* ucmd
 				// a man in sight over skill 7: a quicker flick on to him
 				// ("bot_flick", the rate's change x2 at 10) - half the rifle
 				// frames 20+ degrees off him were the sighting's first 0.2 s
-				if (ent->bot.see_enemies && BOTLIB_FireAB(ent))
+				if ((ent->bot.see_enemies || BOTLIB_HeardNow(ent)) && BOTLIB_FireAB(ent))
 					acc *= 1 + (gi.cvar("bot_flick", "2", 0)->value - 1) * Q_clipf((BOTLIB_SkillLevel(ent) - 7) / 3, 0, 1);
 				if (acc > 0) {
 					float lo = last_turn[me] - acc, hi = last_turn[me] + acc;
@@ -1415,12 +1635,18 @@ static void BOTLIB_Think_Gamemode(edict_t* self)
 ///////////////////////////////////////////////////////////////////////
 // Main Think function for bot
 ///////////////////////////////////////////////////////////////////////
+static void BOTLIB_Think_(edict_t* self);
 void BOTLIB_Think(edict_t* self)
 {
+	PROF(7, BOTLIB_Think_(self));
+}
+static void BOTLIB_Think_(edict_t* self)
+{
+	BOTLIB_ThreatUpdate();
 	usercmd_t ucmd;
 
 	//rekkie -- Fake Bot Client -- s
-	BOTLIB_Think_Client(self);
+	PROF(15, BOTLIB_Think_Client(self));
 	//rekkie -- Fake Bot Client -- e
 
 	// Set up client movement
@@ -1445,7 +1671,7 @@ void BOTLIB_Think(edict_t* self)
 
 	// Respawn logic
 	if (self->deadflag == DEAD_DEAD) {
-		BOTLIB_Think_Respawn(self, &ucmd);
+		PROF(8, BOTLIB_Think_Respawn(self, &ucmd));
 	}
 
 	// Don't execute thinking code if not alive
@@ -1468,7 +1694,7 @@ void BOTLIB_Think(edict_t* self)
 		goto end_think; // Skip bot logic
 
 	// Make decisions based on gamemode
-	BOTLIB_Think_Gamemode(self);
+	PROF(0, BOTLIB_Think_Gamemode(self));
 
 	if (0) // Always follow player -- && (level.framenum % HZ == 0))
 	{
@@ -1490,10 +1716,11 @@ void BOTLIB_Think(edict_t* self)
 		}
 	}
 
-	BOTLIB_FindVisibleAllies(self); // Find visible allies
-	BOTLIB_Radio(self, &ucmd);
-	self->bot.see_enemies = BOTLIB_FindEnemy(self); // Find visible enemies
-	BOTLIB_Reload(self); // Reload the weapon if needed
+	PROF(5, BOTLIB_FindVisibleAllies(self)); // Find visible allies
+	PROF(9, BOTLIB_Radio(self, &ucmd));
+	PROF(1, self->bot.see_enemies = BOTLIB_FindEnemy(self)); // Find visible enemies
+	BOTLIB_KnowUpdate(self);	// what it hears; places it finds empty
+	PROF(10, BOTLIB_Reload(self)); // Reload the weapon if needed
 
 	// This doesn't mean that the bot sees itself as an enemy
 	// self->enemy is which bot the current self->bot is targeting
@@ -1546,26 +1773,26 @@ void BOTLIB_Think(edict_t* self)
 	qboolean playing_opening = BOTLIB_OpeningActive(self);
 	if (!playing_opening && (self->bot.state == BOT_MOVE_STATE_MOVE || self->bot.state == BOT_MOVE_STATE_WANDER || self->bot.state == BOT_MOVE_STATE_STAND))
 	{
-		BOTLIB_FollowPath(self); // Get current and next node back from nav code.
+		PROF(2, BOTLIB_FollowPath(self)); // Get current and next node back from nav code.
 		// not over a jump or a ladder of the players' (botlib_moves.c): the
 		// keys make it, and the bot library would launch it its own way
 		if (!BOTLIB_MoveBusy(self))
-			BOTLIB_Wander(self, &ucmd);
+			PROF(11, BOTLIB_Wander(self, &ucmd));
 	}
 
-	BOTLIB_TouchingLadder(self);
+	PROF(16, BOTLIB_TouchingLadder(self));
 	aim_stage[self - g_edicts][0] = aim_err_now(self);   // AIM temporary
 	if (!playing_opening || self->bot.see_enemies)
-		BOTLIB_Look(self, &ucmd);       // (an opening kept through a fight: the aim is the bot library's)
+		PROF(3, BOTLIB_Look(self, &ucmd));       // (an opening kept through a fight: the aim is the bot library's)
 	aim_stage[self - g_edicts][1] = aim_err_now(self);   // AIM temporary
 
-	BOTLIB_ChooseWeapon(self);
+	PROF(12, BOTLIB_ChooseWeapon(self));
 
 	// When out of sight of enemies
 	if (self->bot.see_enemies == false)
 	{
-		BOTLIB_Healing(self, &ucmd); // Check if bot needs to heal
-		BOTLIB_ReadyWeapon(self); // Change to a better weapon
+		PROF(13, BOTLIB_Healing(self, &ucmd)); // Check if bot needs to heal
+		PROF(13, BOTLIB_ReadyWeapon(self)); // Change to a better weapon
 
 		// Sniper bots should zoom in before an encounter
 		if ((rand() % 10) == 0)
@@ -1607,34 +1834,52 @@ void BOTLIB_Think(edict_t* self)
 		}
 	}
 
-	// players keep firing a moment after he is gone round the corner, at
-	// where he was ("bot_keepfire", seconds)
-	{
-		static int seen_at[MAX_CLIENTS + 1];
-		int me = self - g_edicts;
-		if (me >= 1 && me <= MAX_CLIENTS) {
-			if (self->bot.see_enemies && self->bot.enemy_in_xhair)
-				seen_at[me] = level.framenum;
-			else if (!self->bot.see_enemies && seen_at[me] &&
-				level.framenum - seen_at[me] <= (BOTLIB_FireAB(self) ? gi.cvar("bot_keepfire2", "0.5", 0)->value : 0.3f) * HZ &&
-				(self->client->weaponstate == WEAPON_READY || self->client->weaponstate == WEAPON_FIRING) &&
-				self->client->weapon && self->client->weapon->typeNum != SNIPER_NUM && self->client->weapon->typeNum != GRENADE_NUM &&
-				self->client->weapon->typeNum != KNIFE_NUM && self->client->weapon->typeNum != HC_NUM &&
-				!(teamplay->value && lights_camera_action > 0))
-				self->bot.bi.actionflags |= ACTION_ATTACK;
-		}
+	// gone round a corner: the edge he went behind, aimed at and fired
+	BOTLIB_CornerFire(self);
+
+	// a sniper fires on him only: its view as it is (not where it turns to)
+	// within his half-width of his chest - the 2 degrees a rifle at skill
+	// 10 fires inside is two bodies at a sniper's distance
+	// a pistol likewise, on its view as it is: the gate above reads where
+	// the view turns to, and close in his angle is wide - the pistols'
+	// ground shots left were close fights fired 10-70 degrees off, the
+	// view still swinging round onto him ("bot_pistolaim", units off his
+	// middle)
+	int ptn = self->client->weapon ? self->client->weapon->typeNum : 0;
+	if (self->bot.see_enemies && self->enemy && (ptn == MK23_NUM || ptn == DUAL_NUM) && gi.cvar("bot_pistolaim", "0", 0)->value > 0) {
+		vec3_t fwd, to, eye = { self->s.origin[0], self->s.origin[1], self->s.origin[2] + self->viewheight };
+		AngleVectors(self->client->v_angle, fwd, NULL, NULL);
+		VectorCopy(self->enemy->s.origin, to);
+		to[2] += 4;
+		VectorSubtract(to, eye, to);
+		float d = VectorNormalize(to);
+		// - but never finer than bot_pistolaim_min (2.5) degrees: 18 units
+		// at 1000 is one, tighter than a bot's aim holds, and pistol bots
+		// crouched there facing each other with half their shots unfired
+		// (11 Dec 2026, live)
+		float tol = max(atanf(gi.cvar("bot_pistolaim", "0", 0)->value / max(d, 32.0f)), DEG2RAD(gi.cvar("bot_pistolaim_min", "2.5", 0)->value));
+		self->bot.enemy_in_xhair = DotProduct(fwd, to) >= cosf(tol);
+	}
+	if (self->bot.see_enemies && self->enemy && bot_sniper_zoomed(self)) {
+		vec3_t fwd, to, eye = { self->s.origin[0], self->s.origin[1], self->s.origin[2] + self->viewheight };
+		AngleVectors(self->client->v_angle, fwd, NULL, NULL);
+		VectorCopy(self->enemy->s.origin, to);
+		to[2] += 4;
+		VectorSubtract(to, eye, to);
+		float d = VectorNormalize(to);
+		self->bot.enemy_in_xhair = DotProduct(fwd, to) >= cosf(atanf(14 / max(d, 64.0f)));
 	}
 
 	if (self->bot.see_enemies)
 	{
 		if (self->bot.enemy_in_xhair)
-			BOTLIB_Attack(self, &ucmd);
+			PROF(17, BOTLIB_Attack(self, &ucmd));
 
 		else if (self->client->weapon == FindItemByNum(HC_NUM) && BOTLIB_Infront(self, self->enemy, 0.3))
-			BOTLIB_Attack(self, &ucmd);
+			PROF(17, BOTLIB_Attack(self, &ucmd));
 
 		else if (self->client->weapon == FindItemByNum(GRENADE_NUM) && BOTLIB_Infront(self, self->enemy, 0.3))
-			BOTLIB_Attack(self, &ucmd);
+			PROF(17, BOTLIB_Attack(self, &ucmd));
 	}
 
 	// Training mode overrides
@@ -1660,7 +1905,7 @@ end_think:
 	// their velocity. (It was not used for anything else.)
 
 	aim_stage[self - g_edicts][2] = aim_err_now(self);   // AIM temporary
-	BOTLIB_BotInputToUserCommand(self, &self->bot.bi, &ucmd, self->bot.bi.viewangles, self->client->ps.pmove.pm_time);
+	PROF(4, BOTLIB_BotInputToUserCommand(self, &self->bot.bi, &ucmd, self->bot.bi.viewangles, self->client->ps.pmove.pm_time));
 
 	// The move as a player's client sends it: several commands a server
 	// frame, not one of 100 ms. The player movement takes gravity before
@@ -1671,14 +1916,17 @@ end_think:
 		static cvar_t *bot_substeps;
 		if (!bot_substeps)
 			bot_substeps = gi.cvar("bot_substeps", "8", 0);
-		int steps = Q_clip((int)bot_substeps->value, 1, 10);
+		int steps = Q_clip((int)bot_substeps->value, 1, 25);
 		int msec = ucmd.msec;
 		// a hop through a landing: the jump pressed afresh every other step,
 		// as a player jumps the moment he lands (the player movement jumps
 		// on a new press only, and a frame's commands are all the same)
 		qboolean pulse = BOTLIB_OpeningPulse(self);
+		if (BOTLIB_FallGuard(self, &ucmd, pulse))
+			pulse = false;
 		if (team_round_going)
-			BOTLIB_PlaceTick(self);
+			PROF(14, BOTLIB_PlaceTick(self));
+			BOTLIB_ViewProbe(self);   // VIEW temporary
 		if (getenv("DN_POS") && self->health > 0 && self->solid != SOLID_NOT && team_round_going)    // POS temporary
 			gi.dprintf("POS %d c%d %.0f %.0f %.0f %.0f %d %d %d %d %d %d %.0f %.1f %.1f %d %d\n", (int)level.framenum, (int)(self - g_edicts), self->s.origin[0], self->s.origin[1], self->s.origin[2],
 				sqrtf(self->velocity[0] * self->velocity[0] + self->velocity[1] * self->velocity[1]), BOTLIB_OpeningActive(self), self->bot.see_enemies, BOTLIB_FightActive(self),
@@ -1714,6 +1962,13 @@ end_think:
 			// over the takeoff) adds 270 to what is left: a double jump
 			if (pulse || BOTLIB_MoveJumpHold(self))
 				ucmd.upmove = (self->client->ps.pmove.pm_flags & PMF_JUMP_HELD) ? 0 : SPEED_RUN;
+			// a hop chain's next jump is pressed on a landing inside the
+			// frame: the guard looks again there, before it goes
+			if (st > 0 && ucmd.upmove > 0 && self->groundentity && BOTLIB_FallGuard(self, &ucmd, true))
+				pulse = false;
+			// a planned jump: its own command for the step, keys and view
+			BOTLIB_MovePlanStep(self, &ucmd);
+			BOTLIB_BlindFireGate(self, &ucmd);     // a shot at a man out of sight: on the view it leaves on
 			ClientThink(self, &ucmd);
 			if (!self->inuse || self->health <= 0 || self->client->ps.pmove.pm_type != PM_NORMAL)
 				break;
@@ -1725,6 +1980,366 @@ end_think:
 }
 
 
+
+/*
+ * Corner fire. A man in the fight going out of sight behind cover may
+ * peek back: players hold their aim on the edge he went behind and fire
+ * at it - a rifle sprayed, a shotgun or handcannon shot once up close, a
+ * sniper's one shot a moment on, a knife thrown; one out of ammo pulls a
+ * knife and throws that. The aim is the edge itself, not where he was nor
+ * the wall: from where he was last seen, chest high, along his way into
+ * the cover, the last point the bot's eye still has a clear line to - a
+ * shot there passes the corner and meets the shoulder of a man strafing
+ * back out. Each time he goes, a roll (bot_cornerfire_base +
+ * bot_cornerfire_step * skill: 0.7 at 10) decides the fire; without it
+ * the bot only holds the aim there. 0.6-1.5 s, ended by him back in
+ * sight (the fight takes over), dead, or someone else seen. It took over
+ * "bot_keepfire2" (0.5 s at where he was, rifles and pistols, always).
+ */
+static struct {
+	int         seen_at, until, him, shots, fire_at, view_at;
+	vec3_t      seen_o, seen_v, aim, view;     // view: the aim's view, set view_at
+	qboolean    on, fire, knife;
+} corner[MAX_CLIENTS + 1];
+
+// Where to fire round a corner: into the open beside the edge he went
+// behind, not on it. The aim was the last point of his path still in
+// sight - the wall's very rim, so the spread and the turn put most of the
+// shots into the wall. Now the last point along his way that has
+// bot_cornermargin (16) units plus a degree of the distance clear beyond
+// it as well, i.e. at least a body's width inside the open side; a man
+// standing still went one side or the other: the side the wall is on.
+static void corner_edge(edict_t *self, int me)
+{
+	vec3_t eye = { self->s.origin[0], self->s.origin[1], self->s.origin[2] + self->viewheight };
+	vec3_t dir = { corner[me].seen_v[0], corner[me].seen_v[1], 0 }, q, m;
+	float sp = VectorNormalize(dir);
+	VectorCopy(corner[me].seen_o, corner[me].aim);
+	corner[me].aim[2] += 10;       // chest
+	float dist = Distance(eye, corner[me].aim);
+	float margin = gi.cvar("bot_cornermargin", "16", 0)->value + dist * 0.0175f;
+	if (gi.cvar("bot_cornermargin", "16", 0)->value < 0) {     // CORNER temporary: the old aim, to compare
+		if (sp < 40)
+			return;
+		for (float d = 0; d <= 64; d += 4) {
+			VectorMA(corner[me].seen_o, d, dir, q);
+			q[2] = corner[me].seen_o[2] + 10;
+			if (gi.trace(eye, NULL, NULL, q, self, MASK_SOLID).fraction < 1)
+				break;
+			VectorCopy(q, corner[me].aim);
+		}
+		return;
+	}
+	if (sp < 40) {
+		// standing: the side of him the wall is on, across the sight line
+		vec3_t los, perp;
+		VectorSubtract(corner[me].aim, eye, los);
+		los[2] = 0;
+		VectorNormalize(los);
+		VectorSet(perp, -los[1], los[0], 0);
+		int blocked = 0;
+		for (int s = -1; s <= 1; s += 2) {
+			VectorMA(corner[me].aim, s * 40, perp, q);
+			if (gi.trace(eye, NULL, NULL, q, self, MASK_SOLID).fraction < 1)
+				blocked += s;
+		}
+		if (!blocked)
+			return;                 // open both ways: where he stood
+		VectorScale(perp, (float)blocked, dir);
+	}
+	// along his way from 96 back to 64 on: the furthest point with the
+	// margin past it in sight
+	qboolean found = false;
+	for (float d = -96; d <= 64; d += 4) {
+		VectorMA(corner[me].seen_o, d, dir, q);
+		q[2] = corner[me].seen_o[2] + 10;
+		VectorMA(q, margin, dir, m);
+		if (gi.trace(eye, NULL, NULL, q, self, MASK_SOLID).fraction < 1)
+			continue;
+		if (gi.trace(eye, NULL, NULL, m, self, MASK_SOLID).fraction < 1) {
+			if (found)
+				break;
+			continue;
+		}
+		VectorCopy(q, corner[me].aim);
+		found = true;
+	}
+	if (found)
+		return;
+	// no room for the margin: as close to where he went as is in sight
+	for (float d = 0; d >= -96; d -= 4) {
+		VectorMA(corner[me].seen_o, d, dir, q);
+		q[2] = corner[me].seen_o[2] + 10;
+		if (gi.trace(eye, NULL, NULL, q, self, MASK_SOLID).fraction == 1) {
+			VectorCopy(q, corner[me].aim);
+			return;
+		}
+	}
+}
+
+/*
+ * The last word on a shot at a man out of sight, on the view the frame
+ * actually sends: the corner fire aims, then the look field, the wall
+ * view and the rest turned the view on in the same frame and the trigger
+ * stayed down - 54% of the corner shots went into a wall short of the
+ * aim, some 20 degrees down into the floor, some into a teammate. Held if
+ * the line (with its spread, corner_wall_shot's) meets a wall short of
+ * the corner's aim - or, with no corner aim, anything within 256 - or a
+ * teammate.
+ */
+void BOTLIB_BlindFireGate(edict_t *self, usercmd_t *ucmd)
+{
+	int me = self - g_edicts;
+	if (me < 1 || me > MAX_CLIENTS || !(ucmd->buttons & BUTTON_ATTACK) || self->bot.see_enemies || !self->client ||
+		gi.cvar("bot_blindgate", "1", 0)->value <= 0)
+		return;
+	int tn = self->client->weapon ? self->client->weapon->typeNum : 0;
+	if (tn == KNIFE_NUM || tn == GRENADE_NUM)
+		return;     // thrown: their own arcs
+	vec3_t ang, fwd, right, up, end;
+	if (corner[me].on && corner[me].view_at == level.framenum) {
+		// the corner's own fire: on the corner's view, whatever turned
+		// the view since in this frame (the look field, the wall view)
+		for (int i = 0; i < 2; i++)
+			ucmd->angles[i] = ANGLE2SHORT(corner[me].view[i]);     // (as every view here is sent: no delta taken off)
+	}
+	for (int i = 0; i < 3; i++)
+		ang[i] = SHORT2ANGLE(ucmd->angles[i] + self->client->ps.pmove.delta_angles[i]);
+	AngleVectors(ang, fwd, right, up);
+	vec3_t eye = { self->s.origin[0], self->s.origin[1], self->s.origin[2] + self->viewheight };
+	float d = corner[me].on ? Distance(eye, corner[me].aim) : 256;
+	float m = gi.cvar("bot_cornerclear", "12", 0)->value + d * 0.03f;
+	qboolean held = false;
+	for (int k = 0; k < 5 && !held; k++) {
+		static const float ox[5] = { 0, 1, -1, 0, 0 }, oy[5] = { 0, 0, 0, 1, -1 };
+		VectorMA(eye, d, fwd, end);
+		VectorMA(end, ox[k] * m, right, end);
+		VectorMA(end, oy[k] * m * 0.5f, up, end);
+		trace_t tr = gi.trace(eye, NULL, NULL, end, self, MASK_SHOT);
+		if (tr.fraction < 1 && ((1 - tr.fraction) * d > 24 || (tr.ent && tr.ent->client && OnSameTeam(self, tr.ent))))
+			held = true;
+	}
+	if (held) {
+		ucmd->buttons &= ~BUTTON_ATTACK;
+		self->bot.bi.actionflags &= ~ACTION_ATTACK;
+	}
+}
+
+// PSHOT temporary: the corner fire's aim, its distance from the eye (-1 none)
+float BOTLIB_CornerAimDist(edict_t *self)
+{
+	int me = self - g_edicts;
+	if (me < 1 || me > MAX_CLIENTS || !corner[me].on)
+		return -1;
+	vec3_t eye = { self->s.origin[0], self->s.origin[1], self->s.origin[2] + self->viewheight };
+	return Distance(eye, corner[me].aim);
+}
+
+// the shot would go into a wall short of the aim: the line along the view
+// the bot turns to, and the one the gun points along now, each with its
+// spread round it - bot_cornerclear (12) units plus 3 in a hundred of the
+// distance either side, up and down (a burst's spread on the wall's rim
+// was the rest of the corner shots that hit it)
+static qboolean corner_wall_shot(edict_t *self, const vec3_t aim)
+{
+	vec3_t eye = { self->s.origin[0], self->s.origin[1], self->s.origin[2] + self->viewheight };
+	float d = Distance(eye, aim);
+	float m = gi.cvar("bot_cornerclear", "12", 0)->value + d * 0.03f;
+	const float *views[2] = { self->bot.bi.viewangles, self->client->v_angle };
+	for (int v = 0; v < 2; v++) {
+		vec3_t fwd, right, up, end;
+		AngleVectors(views[v], fwd, right, up);
+		for (int k = 0; k < 5; k++) {
+			static const float ox[5] = { 0, 1, -1, 0, 0 }, oy[5] = { 0, 0, 0, 1, -1 };
+			VectorMA(eye, d, fwd, end);
+			VectorMA(end, ox[k] * m, right, end);
+			VectorMA(end, oy[k] * m * 0.5f, up, end);
+			trace_t tr = gi.trace(eye, NULL, NULL, end, self, MASK_SOLID);
+			if (tr.fraction < 1 && (1 - tr.fraction) * d > 24)
+				return true;
+		}
+	}
+	return false;
+}
+
+/*
+ * No back to a man it saw lately: for bot_watch (3 s) after it last had
+ * him in sight, the view stays within bot_watchcone (60) degrees of where
+ * he was - the keys turned with it, so the bot goes its way backwards or
+ * sideways as players back off a fight - and only then turns to its path.
+ * The paths and the look field had it turn its back on a man it had just
+ * fought round a corner.
+ */
+void BOTLIB_ViewWatch(edict_t *self, bot_input_t *bi, usercmd_t *ucmd)
+{
+	int me = self - g_edicts;
+	float secs = gi.cvar("bot_watch", "3", 0)->value;
+	if (me < 1 || me > MAX_CLIENTS || secs <= 0 || self->bot.see_enemies || !IS_ALIVE(self) || corner[me].on ||
+		!corner[me].seen_at || level.framenum < corner[me].seen_at || level.framenum - corner[me].seen_at > secs * HZ)
+		return;
+	edict_t *h = g_edicts + corner[me].him;
+	if (!corner[me].him || !h->inuse || !h->client || !IS_ALIVE(h))
+		return;
+	vec3_t eye = { self->s.origin[0], self->s.origin[1], self->s.origin[2] + self->viewheight }, to, ang;
+	VectorCopy(corner[me].seen_o, to);
+	to[2] += 10;
+	VectorSubtract(to, eye, to);
+	if (VectorLength(to) < 48)
+		return;
+	vectoangles(to, ang);
+	float cone = gi.cvar("bot_watchcone", "60", 0)->value;
+	float off = anglemod(bi->viewangles[YAW] - ang[YAW] + 180) - 180;
+	if (fabsf(off) <= cone)
+		return;
+	// back inside the cone, by at most 40 degrees a frame (a mouse's turn)
+	float want = ang[YAW] + (off > 0 ? cone : -cone);
+	float turn = anglemod(want - bi->viewangles[YAW] + 180) - 180;
+	turn = Q_clipf(turn, -40, 40);
+	float out = anglemod(bi->viewangles[YAW] + turn);
+	if (ucmd) {
+		// keys already made for the incoming view: turned with it
+		vec3_t a0 = { 0, bi->viewangles[YAW], 0 }, a1 = { 0, out, 0 }, f0, r0, f1, r1, wish;
+		AngleVectors(a0, f0, r0, NULL);
+		AngleVectors(a1, f1, r1, NULL);
+		for (int i = 0; i < 3; i++)
+			wish[i] = f0[i] * ucmd->forwardmove + r0[i] * ucmd->sidemove;
+		ucmd->forwardmove = DotProduct(wish, f1);
+		ucmd->sidemove = DotProduct(wish, r1);
+	}
+	bi->viewangles[YAW] = out;
+	float p = ang[PITCH] > 180 ? ang[PITCH] - 360 : ang[PITCH];
+	bi->viewangles[PITCH] = Q_clipf(p, -45, 45);
+	if (getenv("DN_POS") && fabsf(off) > 90)   // WATCH temporary
+		gi.dprintf("WATCH %d c%d off %.0f\n", (int)level.framenum, me, off);
+}
+
+static qboolean corner_has_ammo(edict_t *self)
+{
+	gclient_t *cl = self->client;
+	switch (cl->weapon ? cl->weapon->typeNum : 0) {
+	case M4_NUM: return cl->m4_rds > 0;
+	case MP5_NUM: return cl->mp5_rds > 0;
+	case MK23_NUM: return cl->mk23_rds > 0;
+	case DUAL_NUM: return cl->dual_rds > 0;
+	case M3_NUM: return cl->shot_rds > 0;
+	case HC_NUM: return cl->cannon_rds > 0;
+	case SNIPER_NUM: return cl->sniper_rds > 0;
+	case KNIFE_NUM: return INV_AMMO(self, KNIFE_NUM) > 0;
+	default: return false;
+	}
+}
+
+void BOTLIB_CornerFire(edict_t *self)
+{
+	int me = self - g_edicts;
+	if (me < 1 || me > MAX_CLIENTS || !self->client || !IS_ALIVE(self))
+		return;
+	static cvar_t *base, *step;
+	if (!base) {
+		base = gi.cvar("bot_cornerfire_base", "0.1", 0);
+		step = gi.cvar("bot_cornerfire_step", "0.06", 0);
+	}
+	edict_t *e = self->enemy;
+	if (self->bot.see_enemies && e && e->client) {
+		// in sight: where he is and where he goes, for when he is not
+		corner[me].on = false;
+		corner[me].seen_at = level.framenum;
+		corner[me].him = e - g_edicts;
+		VectorCopy(e->s.origin, corner[me].seen_o);
+		VectorCopy(e->velocity, corner[me].seen_v);
+		return;
+	}
+	if (self->bot.see_enemies || (teamplay->value && lights_camera_action > 0))
+		return;
+	if (!corner[me].on) {
+		// just gone (the frame after he was seen), and he was the fight's
+		if (corner[me].seen_at != level.framenum - 1 || !corner[me].him)
+			return;
+		edict_t *h = g_edicts + corner[me].him;
+		if (!h->inuse || !h->client || !IS_ALIVE(h) || Distance(self->s.origin, h->s.origin) > 1500)
+			return;
+		corner[me].on = true;
+		corner[me].until = level.framenum + (int)((0.6f + 0.9f * random()) * HZ);
+		corner[me].fire = random() < base->value + step->value * BOTLIB_SkillLevel(self);
+		corner[me].shots = 0;
+		corner[me].knife = false;
+		corner[me].fire_at = level.framenum + (self->client->weapon && self->client->weapon->typeNum == SNIPER_NUM ? 3 + rand() % 4 : 0);
+		corner_edge(self, me);
+		// out of ammo with knives on him: out with one, and throw it
+		if (corner[me].fire && !corner_has_ammo(self) && INV_AMMO(self, KNIFE_NUM) > 0 &&
+			Distance(self->s.origin, h->s.origin) < 900 && BOTLIB_ChangeSpecialWeapon(self, KNIFE_NUM)) {
+			self->client->pers.knife_mode = 1;
+			corner[me].knife = true;
+			corner[me].until = level.framenum + 2 * HZ;
+		}
+		if (getenv("DN_POS"))   // CORNER temporary
+			gi.dprintf("CORNER %d c%d c%d fire %d knife %d w %d dist %.0f edge %.0f\n", (int)level.framenum, me, corner[me].him, corner[me].fire, corner[me].knife,
+				self->client->weapon ? self->client->weapon->typeNum : 0, Distance(self->s.origin, h->s.origin), Distance(corner[me].aim, h->s.origin));
+	}
+	edict_t *h = g_edicts + corner[me].him;
+	if (level.framenum > corner[me].until || !h->inuse || !IS_ALIVE(h)) {
+		corner[me].on = false;
+		return;
+	}
+	// the aim on the edge, at the turn rate a man in sight gets
+	vec3_t eye = { self->s.origin[0], self->s.origin[1], self->s.origin[2] + self->viewheight }, to, ang;
+	VectorSubtract(corner[me].aim, eye, to);
+	int tn = self->client->weapon ? self->client->weapon->typeNum : 0;
+	if (tn == KNIFE_NUM) {
+		// thrown at 1200 under gravity: up by the drop over the way
+		float d = VectorLength(to), t = d / 1200;
+		to[2] += 0.5f * sv_gravity->value * t * t;
+	}
+	vectoangles(to, ang);
+	if (ang[PITCH] > 180)
+		ang[PITCH] -= 360;
+	// from where it looks now, not from what the look field or a sound
+	// asked this frame (a turn to steps heard held it off the edge)
+	for (int i = 0; i < 2; i++) {
+		float dd = anglemod(ang[i] - self->client->v_angle[i] + 180) - 180;
+		self->bot.bi.viewangles[i] = self->client->v_angle[i] + Q_clipf(dd, -30, 30);
+	}
+	VectorCopy(self->bot.bi.viewangles, corner[me].view);
+	corner[me].view[ROLL] = 0;
+	corner[me].view_at = level.framenum;
+	if (!corner[me].fire || level.framenum < corner[me].fire_at || !corner_has_ammo(self))
+		return;
+	if (self->client->weaponstate != WEAPON_READY && self->client->weaponstate != WEAPON_FIRING)
+		return;
+	// on the edge first (within 4 degrees)
+	vec3_t fwd;
+	AngleVectors(self->bot.bi.viewangles, fwd, NULL, NULL);
+	VectorNormalize(to);
+	if (DotProduct(fwd, to) < cosf(DEG2RAD(4)))
+		return;
+	// and its real view not on the wall: the turn and an automatic's
+	// recoil walk the shots onto it ("bot_cornerwall")
+	if (gi.cvar("bot_cornerwall", "1", 0)->value > 0 && corner_wall_shot(self, corner[me].aim))
+		return;
+	float dist = Distance(self->s.origin, h->s.origin);
+	switch (tn) {
+	case M4_NUM: case MP5_NUM: case MK23_NUM: case DUAL_NUM:
+		break;                                  // sprayed, or fired on
+	case M3_NUM:
+		if (dist > 600 || corner[me].shots >= 1) return;
+		break;
+	case HC_NUM:
+		if (dist > 400 || corner[me].shots >= 1) return;
+		break;
+	case SNIPER_NUM:
+		if (corner[me].shots >= 1) return;
+		break;
+	case KNIFE_NUM:
+		self->client->pers.knife_mode = 1;
+		if (corner[me].shots >= 2) return;
+		break;
+	default:
+		return;                                 // grenades: not this way
+	}
+	if (self->client->weaponstate == WEAPON_READY)
+		corner[me].shots++;
+	self->bot.bi.actionflags |= ACTION_ATTACK;
+}
 
 // Return's the optimal pitch for throwing a knife at an enemy
 float BOTLIB_ThrowingKnifePitch(edict_t* self)
