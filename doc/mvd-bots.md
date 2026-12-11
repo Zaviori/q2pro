@@ -193,6 +193,86 @@ at the first sighting (28 degrees median, unchanged).
 - Prefiring is not missing: players fire at nobody within 30 degrees in
   14% of their firing frames, bots in 19%.
 
+## Session of 11 Dec 2026 (the second half): where it stands
+
+Pushed as one commit, `6f6949c8` "experimental changes", on
+`origin/experimental-mvd-bots`; the commit-by-commit history of it is
+the local branch `demo-nav-detail` (19 commits, c559d18e at the top).
+The AWS server runs this library (c559d18e = 6f6949c8), with the nav set
+`bots/nav/gangsta.*` rebuilt by d8cedae0 (2220 moves, 509 climbing over
+60 - the players' jumps the nav build used to refuse). Backups of every
+earlier library sit beside it in `/opt/aqtion/action/` as
+`gamearm64.so.bak-*-20261211`.
+
+What went in, each with its switch (0 turns it off on a live server
+with rcon, no restart):
+
+| Switch (default) | What |
+| --- | --- |
+| `bot_role_rush` 150, `bot_role_hold` 0.5, `bot_role_time` 12, `bot_role_switch` 0.25 | rush / hold / sniper roles for the round's first seconds, rated from the players' openings |
+| `bot_push` 0.85 | two on one, or more of us near than of them: push together, on one foe |
+| `bot_perch`, `bot_stayup` 0.6, `bot_sniperhigh` | snipers and holders to high ground, kept there |
+| `bot_climbkeep`, `bot_climbsync`, `bot_climbhand`, `bot_ladderjump`, `bot_boxstage` | climbs finished through a sighting, ladders caught by a jump, box jumps in two stages |
+| `bot_ledge` 0.5 (0.9 at skill 10), `bot_ledge_count` 30, `bot_ledge_skill` 1 | passing the takeoff of a climb players used: up it, the skilled more often and the hardest in reach |
+| `bot_hardbias`, `bot_hardchain` 0.6, `bot_hardchain_diff` 0.8 | the skilled take hard pieces; after a hard jump, the next one hard too (21% -> 58%) |
+| `bot_wallview` 96 | no standing facing a wall |
+| `bot_watch` 3, `bot_watchcone` 60 | the view kept within 60 degrees of a man seen in the last 3 s |
+| `bot_roof`, `bot_roofpeek(_sound)` 0.5, `bot_roof_hold` 1, `bot_roofstay` 0.5, `bot_roofedge` | roofs (read from the map: sky over, a drop near): the middle held 1-3 s, peeks with him known, no edge trips for nothing |
+| `bot_burst_range` 800, `bot_burst_pause` 1 | M4/MP5 at range: bursts, a 1.5-3 s pause, to cover |
+| `bot_glimpse_range` 1000, `bot_glimpse_time` 1.5, `bot_glimpse_long` 0.25 | a far glimpse: a short first burst, then after him (not snipers, not on a roof) |
+| `bot_opencommit` 0.7, `bot_openmag` 0.5 | the opening run on through a sighting, firing, half the magazine kept |
+| `bot_cornermargin` 16, `bot_cornerwall`, `bot_cornerclear` 12, `bot_blindgate` | corner fire into the open beside the edge; no shot at a man out of sight that meets a wall or a teammate |
+| `bot_pistolcrouch` 300, `bot_aimeye`, `bot_aimeye_z` 22 | pistols fought crouched past 300; aim taken from the eye |
+| `bot_pistolaim` **0** | the pistol's real-view gate - OFF: at range it left pistol bots crouched facing each other, not firing (seen live 11 Dec) |
+| `bot_fallsafe_v` 500 | fall guard margin |
+| `bot_sniperaim` | sniper fires on its chest only |
+
+`!resetmap` in chat restarts the map (anyone, once in 10 s).
+
+Last measures (four 7-minute bot games, skill 10, against the 64 newest
+gangsta demos' players): climbs over 56 up 2.8/min (players 2.8), over
+120 1.57 (1.83); roof middle 48% of standing (45%), time on roofs 21%
+(31%), edge trips followed by a shot 33% (58%); pause between bursts at
+1000+ 1.5-2.3 s (2.3), shots per burst 3 (6-7); corner shots into a
+wall 0% (were 66%); damaging falls survived 0.10-0.20/min (0.032).
+
+**Open, for next time:**
+- Corner prefire is now rare (64 clean shots in four games against about
+  235 before): `bot_cornerclear` may be too strict.
+- Roofs: bots are up 21% of the time against 31%, and still walk to the
+  edge without a shot two times in three - the bot library's own paths;
+  `op_by_roof` only filters the pieces.
+- Bursts at range are 3 shots against the players' 6-7: the sight breaks
+  them up (the aim leaves him for a frame).
+- Falls: what is left is mostly after the round is decided (the guard
+  allows it then, as players come down) and 10-30 damage drops.
+- Asked and checked, nothing to build: players in 2v1 / 3v1 do not
+  surround (angle at the lone man 57 / 63 deg against 53 in 2v2) and
+  have no common spot to go to (top spot 3-8% of them, even by where
+  he is); they close in slowly (1370 -> 970 units over 12 s).
+- Temporary debug to strip before anything goes upstream: SNIPE, PERCH*,
+  PUSH, ROLE*, CLIMBHAND, VIEW/VIEWPLAYERS/view_src, LAD, REJ, BOXUP,
+  LEDGE*, CHAIN/HARDMADE, WATCH, ROOF/ROOFDBG/ROOFNODE (roof_dump),
+  BURST, GLIMPSE, FALL (p_view.c), FALLG reasons (fg_why), PSHOT
+  (p_weapon.c pshot_probe, BOTLIB_CornerAimDist), the old-aim switch
+  (`bot_cornermargin` < 0), SLOWFRAME/PROF, MVEND/PLAN, CORNER, HIT,
+  and the DN_* gates.
+
+**How to pick up:** the test is `tools/botmatch/pptest.sh <lib> <prefix>
+[cvars]` (four staggered 420 s games on slots 2-5, skill 10,
+`NAVDIR=rb3`, DN_OP on), then the scripts in `tools/botmatch/an/`
+(they carry this session's scratch paths in `S=`; the scratch dir is
+temporary - rebuild `players2.txt` with `sdump` from the 64 demos and
+the nav set from the server):
+`combo.sh <prefix>` (corner shots, pistol shots, chains, watch, falls),
+`climbs56.py`, `falls3.py`, `falldetail.py`, `mvstat.sh` (made rate by
+move kind), `bursts.py` (bursts by range), `roofplay2.py` and
+`roofpull.py` (with `gangsta-roofnodes.txt`, the roof nodes the map
+check finds: 924), `sit.py`, `sit2.py` (game situations). Deploy:
+rsync `src/` to the server, `ninja gamearm64.so`, back up, install,
+restart, then 150 s of `bot_countashuman 1` and the journal's SLOWFRAME,
+and `bot_countashuman 0` in the same command - only with nobody on.
+
 ## Measuring
 
 `tools/botmatch/` (scripts carry the scratch paths of the session that
