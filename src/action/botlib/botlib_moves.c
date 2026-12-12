@@ -1279,12 +1279,48 @@ qboolean BOTLIB_MovePlanStep(edict_t *ent, usercmd_t *ucmd)
 	ucmd->forwardmove = c->fwd;
 	ucmd->sidemove = c->side;
 	ucmd->upmove = c->up;
-	ucmd->angles[YAW] = c->yaw - ent->client->ps.pmove.delta_angles[YAW];
+	short yaw = c->yaw;
+	if (gi.cvar("bot_jumplook", "1", 0)->value > 0 && mv_bot[me].move >= 0 && mv_bot[me].move < mv.count) {
+		// the plan's push in the world under a view of its own: at the
+		// landing, or within the watch of a man seen lately, turned 45
+		// degrees in a tenth of a second at most (the plan's own yaws
+		// swung up to 170 in one, strafing for speed)
+		const bot_move_t *m = &mv.moves[mv_bot[me].move];
+		float was = i ? ent->bot.bi.viewangles[YAW] : ent->client->v_angle[YAW];
+		float want = mv_dist_xy(ent->s.origin, m->b) > 48 ? mv_yaw_to(ent->s.origin, m->b) : was;
+		vec3_t o;
+		if (BOTLIB_ManWatched(ent, o)) {
+			float bear = mv_yaw_to(ent->s.origin, o), cone = gi.cvar("bot_watchcone", "60", 0)->value;
+			want = bear + Q_clipf(anglemod(want - bear + 180) - 180, -cone, cone);
+		}
+		float lim = c->msec * 0.45f;
+		yaw = ANGLE2SHORT(anglemod(was + Q_clipf(anglemod(want - was + 180) - 180, -lim, lim)));
+		float t = DEG2RAD(SHORT2ANGLE((short)(c->yaw - yaw)));
+		// (side is to the right: the yaw's turn the other way)
+		float fwd = c->fwd * cosf(t) + c->side * sinf(t), side = c->side * cosf(t) - c->fwd * sinf(t);
+		ucmd->forwardmove = (short)lrintf(fwd);
+		ucmd->sidemove = (short)lrintf(side);
+	}
+	ucmd->angles[YAW] = yaw - ent->client->ps.pmove.delta_angles[YAW];
 	ucmd->angles[PITCH] = -ent->client->ps.pmove.delta_angles[PITCH];
 	ucmd->angles[ROLL] = -ent->client->ps.pmove.delta_angles[ROLL];
-	ent->bot.bi.viewangles[YAW] = SHORT2ANGLE(c->yaw);
+	ent->bot.bi.viewangles[YAW] = SHORT2ANGLE(yaw);
 	ent->bot.bi.viewangles[PITCH] = 0;
 	return true;
+}
+
+// The view over a jump: near it, at the landing - the run-up backed into
+// and the flight too, as a player keeps his eyes on where he jumps. It
+// looked the way it walked: round 180 to back up, 180 again to run at it,
+// and again each failed try, and with the velocity off every wall it
+// touched - 85 of 100 spins of 300 degrees in 2 s were these, its back to
+// whoever was there (12 Dec 2026). Over the landing, as it is.
+static void mv_jump_view(edict_t *ent, const bot_move_t *m, bot_input_t *bi, usercmd_t *ucmd, float walk_yaw)
+{
+	float yaw = walk_yaw;
+	if (gi.cvar("bot_jumplook", "1", 0)->value > 0 && mv_dist_xy(ent->s.origin, m->a) < 260)
+		yaw = mv_dist_xy(ent->s.origin, m->b) > 48 ? mv_yaw_to(ent->s.origin, m->b) : ent->client->v_angle[YAW];
+	mv_view_ent(ent, bi, ucmd, yaw, 0);
 }
 
 static qboolean mv_jump(edict_t *ent, int me, const bot_move_t *m, bot_input_t *bi, usercmd_t *ucmd)
@@ -1339,7 +1375,7 @@ static qboolean mv_jump(edict_t *ent, int me, const bot_move_t *m, bot_input_t *
 			vec3_t target;
 			VectorMA(m->a, 24, d, target);
 			mv_strafe(ent, target, wish);
-			mv_view_ent(ent, bi, ucmd, RAD2DEG(atan2f(ent->velocity[1], ent->velocity[0])), 0);
+			mv_jump_view(ent, m, bi, ucmd, RAD2DEG(atan2f(ent->velocity[1], ent->velocity[0])));
 			mv_keys(bi->viewangles[YAW], wish, ucmd);
 			return true;
 		}
@@ -1362,7 +1398,7 @@ static qboolean mv_jump(edict_t *ent, int me, const bot_move_t *m, bot_input_t *
 		to[2] = 0;
 		if (VectorNormalize(to) < 1)
 			VectorCopy(d, to);
-		mv_view_ent(ent, bi, ucmd, RAD2DEG(atan2f(to[1], to[0])), 0);
+		mv_jump_view(ent, m, bi, ucmd, RAD2DEG(atan2f(to[1], to[0])));
 		mv_keys(bi->viewangles[YAW], to, ucmd);
 		return true;
 	}
@@ -1385,7 +1421,7 @@ static qboolean mv_jump(edict_t *ent, int me, const bot_move_t *m, bot_input_t *
 		// in the air: strafe toward the landing, gaining speed
 		if (mv_bot[me].phase == MV_APPROACH || mv_bot[me].phase == MV_BACKUP_RUN)
 			mv_bot[me].phase = MV_FLIGHT;       // went off the edge: make what we can of it
-		mv_view_ent(ent, bi, ucmd, RAD2DEG(atan2f(ent->velocity[1], ent->velocity[0])), 0);
+		mv_jump_view(ent, m, bi, ucmd, RAD2DEG(atan2f(ent->velocity[1], ent->velocity[0])));
 		// coming down over the landing: the landing's speed already - at
 		// the arc's 400-500 u/s the bots bounced off its edge, back up and
 		// over the far side, never touching down (10 Dec 2026)
@@ -1587,7 +1623,7 @@ static qboolean mv_jump(edict_t *ent, int me, const bot_move_t *m, bot_input_t *
 	wish[2] = 0;
 	if (VectorNormalize(wish) < 1)
 		VectorCopy(d, wish);
-	mv_view_ent(ent, bi, ucmd, RAD2DEG(atan2f(wish[1], wish[0])), 0);
+	mv_jump_view(ent, m, bi, ucmd, RAD2DEG(atan2f(wish[1], wish[0])));
 	mv_keys(bi->viewangles[YAW], wish, ucmd);
 	return true;
 }
@@ -1725,6 +1761,17 @@ static qboolean mv_ladder(edict_t *ent, int me, const bot_move_t *m, bot_input_t
 	mv_view_ent(ent, bi, ucmd, yaw, 0);
 	mv_keys(yaw, wish, ucmd);
 	return true;
+}
+
+// may the view be anywhere: not on a ladder or stepping on to it (it is
+// climbed by the view on it)
+qboolean BOTLIB_MoveViewFree(edict_t *ent)
+{
+	int me = ent - g_edicts;
+	if (me < 1 || me > MAX_CLIENTS || !mv.count || mv_bot[me].move < 0 || mv_bot[me].move >= mv.count)
+		return true;
+	const bot_move_t *m = &mv.moves[mv_bot[me].move];
+	return m->kind == BOT_MOVE_JUMP || (ent->groundentity && mv_dist_xy(ent->s.origin, m->a) > 72);
 }
 
 // the input for a move under way: true if it was made here

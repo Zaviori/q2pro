@@ -692,6 +692,7 @@ static struct {
 } dodge[MAX_CLIENTS + 1];
 static int dodge_fire_from[MAX_CLIENTS + 1], dodge_fire_seen[MAX_CLIENTS + 1];  // when a trigger was pulled
 static qboolean cover_find(edict_t *self, const vec3_t at, vec3_t out);
+static qboolean pl_sees(const vec3_t from, const vec3_t to);
 
 static qboolean dodge_on(edict_t *self)
 {
@@ -1461,14 +1462,24 @@ static void km_note(edict_t *self, edict_t *e, int how, float err)
 	km[me][him].how = how;
 }
 
+static int watch_at[MAX_CLIENTS + 1][KM_MAX + 1];       // when it saw him, or was hit by him, itself
+static void watch_note(edict_t *self, edict_t *e)
+{
+	int me = self - g_edicts, him = e - g_edicts;
+	if (me >= 1 && me <= MAX_CLIENTS && him >= 1 && him <= KM_MAX)
+		watch_at[me][him] = level.framenum;
+}
+
 void BOTLIB_KnowSeen(edict_t *self, edict_t *e)
 {
+	watch_note(self, e);
 	km_note(self, e, KM_SEEN, 0);
 }
 
 void BOTLIB_KnowHurt(edict_t *self, edict_t *attacker)
 {
 	if (attacker && attacker->client && attacker != self && !OnSameTeam(self, attacker))
+		watch_note(self, attacker),
 		km_note(self, attacker, KM_HURT, 0.15f * Distance(self->s.origin, attacker->s.origin));
 }
 
@@ -1508,6 +1519,129 @@ static qboolean km_where(edict_t *self, int him, vec3_t o, int *age, int *how)
 static qboolean km_enemy(edict_t *self, edict_t *e)
 {
 	return e != self && e->inuse && e->client && e->client->resp.team && e->solid != SOLID_NOT && e->health > 0 && !OnSameTeam(self, e);
+}
+
+/*
+ * The man to keep the eyes on: of those it saw itself (or was hit by) in
+ * the last bot_watch (3 s), fought or not, the one it watches already
+ * unless another was seen a second later. The watch kept to the man it
+ * had been fighting: from one it let be, flanked or would not fight (a
+ * far sniper) it turned its back, him in sight (12 Dec 2026).
+ */
+qboolean BOTLIB_ManWatched(edict_t *self, vec3_t o)
+{
+	static int on[MAX_CLIENTS + 1];
+	int me = self - g_edicts, team = self->client ? self->client->resp.team : 0;
+	if (me < 1 || me > MAX_CLIENTS || me > KM_MAX || team < 1 || team > 2)
+		return false;
+	int secs = gi.cvar("bot_watch", "3", 0)->value * HZ, best = 0, bat = 0;
+	for (int c = 1; c <= game.maxclients && c <= KM_MAX; c++) {
+		int at = watch_at[me][c];       // (his place found empty since: he is about there still)
+		if (!at || !km[me][c].at || at <= km_round_at || at > level.framenum || level.framenum - at > secs ||
+			!km_enemy(self, g_edicts + c) || Distance(km[me][c].o, self->s.origin) < 48)
+			continue;
+		if (c == on[me])
+			at += HZ;
+		if (at > bat) {
+			bat = at;
+			best = c;
+		}
+	}
+	on[me] = best;
+	if (!best)
+		return false;
+	VectorCopy(km[me][best].o, o);
+	return true;
+}
+
+/*
+ * Bandaging it can not shoot: out of sight till it is done
+ * ("bot_bandagehide", 1). With a man in sight, or known of in the last
+ * 5 s and the line to his place open, to cover; else it stays where it is
+ * hidden, no hunting and no new piece. (The bandage went on at a crouch
+ * whatever it was doing, the way up to the enemy too.) The exception: a
+ * teammate within 1000 of it fighting a man within 1500 - on to help.
+ */
+static qboolean bandage_hides(edict_t *self)
+{
+	gclient_t *cl = self->client;
+	if (!cl || !teamplay->value || !team_round_going || lights_camera_action > 0 || !IS_ALIVE(self) || self->solid == SOLID_NOT ||
+		gi.cvar("bot_bandagehide", "1", 0)->value <= 0 || !(cl->bandaging || cl->bandage_stopped || cl->weaponstate == WEAPON_BANDAGING))
+		return false;
+	for (int c = 1; c <= game.maxclients && c <= MAX_CLIENTS && c <= KM_MAX; c++) {
+		edict_t *t = g_edicts + c;
+		if (t == self || !t->inuse || !t->client || !IS_ALIVE(t) || t->solid == SOLID_NOT || !OnSameTeam(self, t) || Distance(t->s.origin, self->s.origin) > 1000)
+			continue;
+		for (int h = 1; h <= game.maxclients && h <= KM_MAX; h++) {
+			edict_t *e = g_edicts + h;
+			if (!km_enemy(self, e) || Distance(e->s.origin, self->s.origin) > 1500)
+				continue;
+			if ((t->is_bot && t->bot.see_enemies && t->enemy == e) || (!t->is_bot && visible(t, e, MASK_SOLID) && infront(t, e)))
+				return false;
+		}
+	}
+	return true;
+}
+
+// in sight, or in the open to the place of one known about lately: where he is
+static qboolean bandage_open(edict_t *self, vec3_t at)
+{
+	if (self->bot.see_enemies && self->enemy) {
+		VectorCopy(self->enemy->s.origin, at);
+		return true;
+	}
+	for (int c = 1; c <= game.maxclients && c <= KM_MAX; c++) {
+		int age;
+		if (km_enemy(self, g_edicts + c) && km_where(self, c, at, &age, NULL) && age < 5 * HZ && Distance(at, self->s.origin) < 2500 && pl_sees(at, self->s.origin))
+			return true;
+	}
+	return false;
+}
+
+// to cover from there, as a dodge goes
+static void bandage_cover(edict_t *self, int me, const vec3_t at)
+{
+	if (dodge_on(self))
+		return;
+	vec3_t to = { at[0] - self->s.origin[0], at[1] - self->s.origin[1], 0 };
+	VectorNormalize(to);
+	dodge[me].by = 0;
+	dodge[me].from = level.framenum;
+	dodge[me].until = level.framenum + HZ;
+	dodge[me].has_cover = cover_find(self, at, dodge[me].cover);
+	int s = level.framenum / (2 * HZ) & 1;
+	VectorSet(dodge[me].dir, s ? to[1] : -to[1], s ? -to[0] : to[0], 0);
+	if (getenv("DN_SEE"))   // BANDAGE temporary
+		gi.dprintf("BANDCOVER %d c%d see %d cover %d\n", (int)level.framenum, me, self->bot.see_enemies, dodge[me].has_cover);
+}
+
+// once a frame: is it hiding while it bandages, and to cover if it must
+qboolean BOTLIB_BandageHold(edict_t *self)
+{
+	static int asked_at[MAX_CLIENTS + 1];
+	static qboolean answer[MAX_CLIENTS + 1];
+	int me = self - g_edicts;
+	if (me < 1 || me > MAX_CLIENTS)
+		return false;
+	if (asked_at[me] != level.framenum + 1) {
+		vec3_t at;
+		asked_at[me] = level.framenum + 1;
+		answer[me] = bandage_hides(self);
+		if (answer[me] && bandage_open(self, at))
+			bandage_cover(self, me, at);
+	}
+	return answer[me];
+}
+
+// about to bandage: not in the open - to cover first
+qboolean BOTLIB_BandageExposed(edict_t *self)
+{
+	int me = self - g_edicts;
+	vec3_t at;
+	if (me < 1 || me > MAX_CLIENTS || gi.cvar("bot_bandagehide", "1", 0)->value <= 0 || !teamplay->value || !bandage_open(self, at))
+		return false;
+	bandage_cover(self, me, at);
+	return true;
 }
 
 // once a think: what it hears, and the places it finds empty
@@ -4322,6 +4456,11 @@ static qboolean op_active(edict_t *self, int me)
 		op_bot[me].slow++;
 	else
 		op_bot[me].slow = 0;
+	if (BOTLIB_BandageHold(self) && self->groundentity) {
+		if (op_bot[me].run >= 0)
+			op_let_go(self, me, "bandage");
+		return false;
+	}
 	if (op_bot[me].run < 0) {
 		if (lights_camera_action > 0)
 			op_choose(self, me);

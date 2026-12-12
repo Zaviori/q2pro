@@ -328,6 +328,36 @@ noise (no snipers and no rule in play gave 12-8 and 6-12). The players
 themselves do shoot at far snipers (55% within 2 s past 800, 20 demos):
 the rule is the user's wish, not the players' numbers.
 
+## 12 Dec 2026: no back to him, no spinning, hidden while bandaging
+
+From the server demo of 14:09-14:55 and 20 player demos (`turn.py`,
+`band.py`; "spin" is 300 degrees one way within 2 s):
+
+- **Spinning**: bots 2.5 a minute alive, players 0.19. 85 of 100 were the
+  jumps of `botlib_moves.c`: the view went where the feet went, so round
+  180 to back up for a run-up, 180 again to run at it, again each failed
+  try, and off every wall in the air; a planned jump played back its
+  computed yaws (up to 170 degrees in a tenth). `bot_jumplook` (1): the
+  view stays on the landing, the keys turned to give the same push -
+  `BOTLIB_MovePlanStep` too (the plan holds: 32 of 280 off it, 54 of 320
+  before). The rest is capped by `bot_spinmax` (200 degrees in 2 s).
+- **Back to a man in sight** within 3 s of facing him: bots 8-10%, players
+  2.2%. The watch (`bot_watch`) knew only the man it had fought, not one it
+  let be, flanked or would not fight (a far sniper). `BOTLIB_ViewGuard`
+  (`bot_viewguard` 1) is the last word on the view out of a fight, for
+  anyone seen in the last 3 s (`BOTLIB_ManWatched`). Ladders near the pole
+  are left alone: they are climbed by the view on them.
+- **Bandaging** (`bot_bandagehide` 1): not begun in the open, to cover if
+  an enemy has the line, no new pieces and no path while it lasts; except
+  with a teammate within 1000 fighting a man within 1500. Before, it went
+  on with whatever it was doing, the hunt too, at a crouch. The players'
+  calls: an enemy's line open to them 8% of the time.
+
+Local games, 2 x 420 s each way: spins 0.23 against 3.53 a minute, backs
+3.3% against 10.2%, way gone while bandaging 36 against 247 units, jumps
+made 249 of 335 against 271 of 438. One team only, 4 x 500 s: 30 rounds to
+15, all four games.
+
 ## Measuring
 
 `tools/botmatch/` (scripts carry the scratch paths of the session that

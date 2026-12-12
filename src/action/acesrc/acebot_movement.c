@@ -2883,10 +2883,14 @@ void BOTLIB_Healing(edict_t* self, usercmd_t* ucmd)
 
 
 			// Bandage if out of sight
-			if (self->health < 7) // Critical condition, just bandage
+			if ((self->health < 7 || (self->bot.bot_bandage_delay_time < level.framenum && closest_enemy > 1024)) && BOTLIB_BandageExposed(self))
+				;       // in the open: to cover first
+			else if (self->health < 7) // Critical condition, just bandage
 			{
 				//Com_Printf("%s %s critical bandaging with health:%d\n", __func__, self->client->pers.netname, self->health);
 				Cmd_Bandage_f(self);
+				if (getenv("DN_SEE") && self->client->bandaging)    // BANDAGE temporary
+					gi.bprintf(PRINT_HIGH, "(%s): Bandaging\n", self->client->pers.netname);
 				self->bot.bot_bandage_delay_time = 0; // Reset timer
 
 				if (self->client->bandaging) self->bot.radioBandaging = true; // If bandaging, flag the bot to radio this in
@@ -2898,6 +2902,8 @@ void BOTLIB_Healing(edict_t* self, usercmd_t* ucmd)
 			{
 				//Com_Printf("%s %s is bandaging with health:%d, bandage delay:%f\n", __func__, self->client->pers.netname, self->health, self->bot_bandage_delay_time);
 				Cmd_Bandage_f(self);
+				if (getenv("DN_SEE") && self->client->bandaging)    // BANDAGE temporary
+					gi.bprintf(PRINT_HIGH, "(%s): Bandaging\n", self->client->pers.netname);
 				self->bot.bot_bandage_delay_time = 0; // Reset timer
 
 				if (self->client->bandaging) self->bot.radioBandaging = true; // If bandaging, flag the bot to radio this in
@@ -2910,7 +2916,8 @@ void BOTLIB_Healing(edict_t* self, usercmd_t* ucmd)
 	if (self->client->bandaging == 1 || self->client->bandage_stopped == 1)
 	{
 		//self->bot.bi.actionflags |= ACTION_HOLDPOS; // Stop moving while bandaging
-		self->bot.bi.actionflags |= ACTION_CROUCH; // Crouch while bandaging
+		if (!BOTLIB_BandageHold(self))
+			self->bot.bi.actionflags |= ACTION_CROUCH; // Crouch while bandaging
 
 		if (self->old_health != self->health)
 			self->old_health = self->health;

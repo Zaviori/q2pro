@@ -1053,7 +1053,7 @@ void BOTLIB_BotInputToUserCommand(edict_t* ent, bot_input_t* bi, usercmd_t* ucmd
 			BOTLIB_FightDone(ent);
 		PROF(19, BOTLIB_Hop(ent, bi, ucmd, fired));
 		PROF(20, BOTLIB_LookField(ent, bi, ucmd));        // looking where the players look
-		if (BOTLIB_RoofHold(ent))
+		if (BOTLIB_RoofHold(ent) || (ent->groundentity && BOTLIB_BandageHold(ent)))
 			ucmd->forwardmove = ucmd->sidemove = ucmd->upmove = 0;   // holding on a roof
 		BOTLIB_ViewOffWall(ent, bi, ucmd);                      // not at a wall
 		BOTLIB_ViewWatch(ent, bi, ucmd);                        // nor its back to a man it just saw
@@ -1268,6 +1268,9 @@ void BOTLIB_BotInputToUserCommand(edict_t* ent, bot_input_t* bi, usercmd_t* ucmd
 		ucmd->forwardmove = ucmd->sidemove = 0;
 	}
 
+	if (!special_move || BOTLIB_MoveViewFree(ent))      // (a ladder is climbed by the view on it)
+		BOTLIB_ViewGuard(ent, bi, ucmd);
+
 	// the view as a hand on a mouse turns it: the bot library snaps it
 	// round in one frame, players seldom turn more than 30 degrees in a
 	// tenth of a second (0.1% of their frames turn 90 or more)
@@ -1348,6 +1351,19 @@ void BOTLIB_BotInputToUserCommand(edict_t* ent, bot_input_t* bi, usercmd_t* ucmd
 				last_turn[me] = 0;
 			sent_yaw[me] = bi->viewangles[YAW];
 			sent_at[me] = level.framenum + 1;
+		}
+	}
+
+	if (getenv("DN_SEE")) {     // SPIN2 temporary: each frame turned 25 and more, and who had it
+		static float ly[MAX_CLIENTS + 1];
+		int me = ent - g_edicts;
+		if (me >= 1 && me <= MAX_CLIENTS) {
+			vec3_t mo;
+			float d = anglemod(bi->viewangles[YAW] - ly[me] + 180) - 180;
+			ly[me] = bi->viewangles[YAW];
+			if (fabsf(d) >= 25)
+				gi.dprintf("SPT %d c%d %.0f open %d move %d see %d heard %d hurt %d man %d round %d lca %d ground %d w %d\n", (int)level.framenum, me, d, opening, special_move, ent->bot.see_enemies,
+					BOTLIB_HeardNow(ent), BOTLIB_HurtTurn(ent), BOTLIB_ManWatched(ent, mo), team_round_going, (int)lights_camera_action, ent->groundentity != NULL, ent->client->weapon ? ent->client->weapon->typeNum : 0);
 		}
 	}
 
@@ -1797,7 +1813,7 @@ static void BOTLIB_Think_(edict_t* self)
 	// a player's opening played back: its keys and view are all his, so
 	// none of the bot library's movement (it writes velocities) or looking
 	qboolean playing_opening = BOTLIB_OpeningActive(self);
-	if (!playing_opening && (self->bot.state == BOT_MOVE_STATE_MOVE || self->bot.state == BOT_MOVE_STATE_WANDER || self->bot.state == BOT_MOVE_STATE_STAND))
+	if (!playing_opening && (BOTLIB_MoveBusy(self) || !BOTLIB_BandageHold(self)) && (self->bot.state == BOT_MOVE_STATE_MOVE || self->bot.state == BOT_MOVE_STATE_WANDER || self->bot.state == BOT_MOVE_STATE_STAND))
 	{
 		PROF(2, BOTLIB_FollowPath(self)); // Get current and next node back from nav code.
 		// not over a jump or a ladder of the players' (botlib_moves.c): the
@@ -2204,6 +2220,8 @@ void BOTLIB_ViewWatch(edict_t *self, bot_input_t *bi, usercmd_t *ucmd)
 {
 	int me = self - g_edicts;
 	float secs = gi.cvar("bot_watch", "3", 0)->value;
+	if (gi.cvar("bot_viewguard", "1", 0)->value > 0)
+		return;         // BOTLIB_ViewGuard, last of all
 	if (me < 1 || me > MAX_CLIENTS || secs <= 0 || self->bot.see_enemies || !IS_ALIVE(self) || corner[me].on || BOTLIB_HurtTurn(self) ||
 		!corner[me].seen_at || level.framenum < corner[me].seen_at || level.framenum - corner[me].seen_at > secs * HZ)
 		return;
@@ -2241,6 +2259,58 @@ void BOTLIB_ViewWatch(edict_t *self, bot_input_t *bi, usercmd_t *ucmd)
 	bi->viewangles[PITCH] = Q_clipf(p, -45, 45);
 	if (getenv("DN_POS") && fabsf(off) > 90)   // WATCH temporary
 		gi.dprintf("WATCH %d c%d off %.0f\n", (int)level.framenum, me, off);
+}
+
+/*
+ * The last word on the view out of a fight, whoever set it - a piece, the
+ * path, a sound: not its back to a man it saw lately (BOTLIB_ManWatched,
+ * within bot_watchcone of his place, the feet going on as they were), and
+ * no spinning: more than "bot_spinmax" (200) degrees the same way round
+ * in 2 s and the view holds. 300 and more in 2 s the bots did 2.5 times
+ * a minute, players 0.19 - the view handed from one of them to the next,
+ * each turning it on (12 Dec 2026).
+ */
+void BOTLIB_ViewGuard(edict_t *self, bot_input_t *bi, usercmd_t *ucmd)
+{
+	static struct { float turn[64], yaw; int at; } vg[MAX_CLIENTS + 1];
+	int me = self - g_edicts, span = min(2 * HZ, 64);
+	if (me < 1 || me > MAX_CLIENTS || gi.cvar("bot_viewguard", "1", 0)->value <= 0)
+		return;
+	float in = bi->viewangles[YAW], out = in, was = self->client->v_angle[YAW];
+	if (!IS_ALIVE(self) || vg[me].at != level.framenum - 1)
+		memset(vg[me].turn, 0, sizeof(vg[me].turn));
+	vg[me].at = level.framenum;
+	vg[me].turn[level.framenum % span] = anglemod(was - vg[me].yaw + 180) - 180;    // last frame's, as it came out
+	vg[me].yaw = was;
+	if (!IS_ALIVE(self) || self->bot.see_enemies || corner[me].on || lights_camera_action > 0)
+		return;
+	vec3_t o;
+	if (!BOTLIB_HurtTurn(self) && BOTLIB_ManWatched(self, o)) {
+		float bear = RAD2DEG(atan2f(o[1] - self->s.origin[1], o[0] - self->s.origin[0]));
+		float cone = gi.cvar("bot_watchcone", "60", 0)->value, off = anglemod(in - bear + 180) - 180;
+		// (held on the side the view is now, not across his bearing and back)
+		float now = anglemod(was - bear + 180) - 180;
+		if (fabsf(off) > cone)
+			out = anglemod(bear + ((fabsf(off) > 120 ? now : off) > 0 ? cone : -cone));
+	} else if (!BOTLIB_HurtTurn(self) && !BOTLIB_HeardNow(self)) {
+		float net = 0, d = anglemod(in - was + 180) - 180, lim = gi.cvar("bot_spinmax", "200", 0)->value;
+		for (int k = 0; k < span; k++)
+			net += vg[me].turn[k];
+		if (lim > 0 && net * d > 0 && fabsf(net + d) > lim)
+			out = was;
+	}
+	if (out == in)
+		return;
+	out = anglemod(was + Q_clipf(anglemod(out - was + 180) - 180, -45, 45));
+	vec3_t a0 = { 0, in, 0 }, a1 = { 0, out, 0 }, f0, r0, f1, r1, wish;
+	AngleVectors(a0, f0, r0, NULL);
+	AngleVectors(a1, f1, r1, NULL);
+	for (int i = 0; i < 3; i++)
+		wish[i] = f0[i] * ucmd->forwardmove + r0[i] * ucmd->sidemove;
+	ucmd->forwardmove = DotProduct(wish, f1);
+	ucmd->sidemove = DotProduct(wish, r1);
+	bi->viewangles[YAW] = out;
+	ucmd->angles[YAW] = ANGLE2SHORT(out);
 }
 
 static qboolean corner_has_ammo(edict_t *self)
