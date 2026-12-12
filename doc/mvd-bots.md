@@ -273,6 +273,32 @@ rsync `src/` to the server, `ninja gamearm64.so`, back up, install,
 restart, then 150 s of `bot_countashuman 1` and the journal's SLOWFRAME,
 and `bot_countashuman 0` in the same command - only with nobody on.
 
+## 12 Dec 2026: the broken view, and shot at
+
+- **The view at 0 0.** `max(random(), 1e-6f)` in the aim jitter drew
+  random() twice (a macro); a 0 the second time, about once in 33000
+  fight frames, left the drift not a number for good. That bot then
+  looked map east, stood still and held fire whenever it had a man in
+  sight, until the server restarted: five of seven after a night up.
+  Fixed, the drift and the sent view guarded ("BADVIEW" in the log: it
+  happened again, from somewhere else). Forced (the draw 0 once in 100):
+  72% of the frames with a man in sight at 0 0 before, 0 after. Short
+  test games never show a fault like this: look at a demo from a server
+  that has been up for a day.
+- **Server demos have no player state for bots**; their entities have
+  position and angles (yaw in 1.4 degree steps). A view sitting at exactly
+  yaw 0 pitch 0 is the mark of the fault above.
+- `bot_undershot` 1: a shot along a line within a body of the bot sends it
+  off the spot, 0.8-1.4 s, to cover or sideways (players move 143 units in
+  that second and are crouched 26% of it). Not a rifle bot with a
+  non-sniper in sight. One team only (`DN_DODGE=<team>`), four 480 s games
+  with snipers at 0.6: 21 rounds to 12.
+- `bot_hurtturn` 1: hit (8 and more) by a man it does not see, the bot
+  lets go of the recorded piece - it played on, back turned, with nobody
+  in sight - and turns to him. Shot at with its back turned, facing him
+  1 s on: 72% (39 cases), 58% before (34), players 42-50%.
+- Temporary: the DODGE print and the `DN_DODGE` gate.
+
 ## Measuring
 
 `tools/botmatch/` (scripts carry the scratch paths of the session that

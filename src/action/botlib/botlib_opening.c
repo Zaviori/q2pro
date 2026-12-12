@@ -665,10 +665,136 @@ static qboolean cover_find(edict_t *self, const vec3_t at, vec3_t out)
 	return found;
 }
 
+/*
+ * Shot at: off the spot. In the second after a shot past them players
+ * have moved a median 143 units, 7% still within 32, crouched 26% of it
+ * (20% when the shooter is gone behind cover again); the bots 63 units,
+ * 24% and 66% (74%) - a sniper stepped out, fired, stepped back and found
+ * the bot crouched where it was (12 Dec 2026). With the chance
+ * "bot_undershot" (1) x (0.5 + 0.04 a skill point) a shot along a line
+ * within a body of the bot sends it, a reaction later, to cover from the
+ * shooter (cover_find) or sideways off his line for 0.8-1.4 s, upright,
+ * its aim left where it is. Not an M4 or MP5 bot with the shooter in
+ * sight and no sniper: that is its fight, crouched.
+ *
+ * Hit by a man it does not see: round to him ("bot_hurtturn", 1), and no
+ * recorded piece played on with its back to him.
+ */
+static struct {
+	int     from, until;        // the dodge, in frames
+	qboolean has_cover;
+	vec3_t  cover, dir;         // where to, or which way
+	int     by;                 // the shooter
+	int     hp, hurt_at, hurt_by;   // the last hit of 8 and more
+} dodge[MAX_CLIENTS + 1];
+static int dodge_fire_from[MAX_CLIENTS + 1], dodge_fire_seen[MAX_CLIENTS + 1];  // when a trigger was pulled
+static qboolean cover_find(edict_t *self, const vec3_t at, vec3_t out);
+
+static qboolean dodge_on(edict_t *self)
+{
+	int me = self - g_edicts;
+	return me >= 1 && me <= MAX_CLIENTS && level.framenum >= dodge[me].from && level.framenum < dodge[me].until &&
+		dodge[me].until - level.framenum < 3 * HZ;
+}
+
+// hit lately by a man it does not see: his number, 0 none
+static int hurt_by_unseen(edict_t *self)
+{
+	int me = self - g_edicts;
+	if (me < 1 || me > MAX_CLIENTS || self->bot.see_enemies || !dodge[me].hurt_at || gi.cvar("bot_hurtturn", "1", 0)->value <= 0)
+		return 0;
+	int age = level.framenum - dodge[me].hurt_at, him = dodge[me].hurt_by;
+	if (age < 2 || age > 3 * HZ / 2 || him < 1 || him > MAX_CLIENTS)
+		return 0;           // (0.2 s: a reaction)
+	edict_t *e = g_edicts + him;
+	return e->inuse && e->client && IS_ALIVE(e) ? him : 0;
+}
+
+qboolean BOTLIB_HurtTurn(edict_t *self)
+{
+	return hurt_by_unseen(self) != 0;
+}
+
+static void dodge_start(edict_t *self, int me, edict_t *e)
+{
+	vec3_t eye = { self->s.origin[0], self->s.origin[1], self->s.origin[2] + self->viewheight };
+	vec3_t to = { e->s.origin[0] - eye[0], e->s.origin[1] - eye[1], 0 };
+	VectorNormalize(to);
+	dodge[me].by = e - g_edicts;
+	dodge[me].from = level.framenum + 2;
+	dodge[me].until = dodge[me].from + (int)((0.8f + 0.6f * random()) * HZ);
+	dodge[me].has_cover = cover_find(self, e->s.origin, dodge[me].cover);
+	// sideways: the side with the more room
+	float room[2];
+	for (int s = 0; s < 2; s++) {
+		vec3_t d = { s ? to[1] : -to[1], s ? -to[0] : to[0], 0 }, end;
+		VectorMA(self->s.origin, 160, d, end);
+		room[s] = gi.trace(self->s.origin, self->mins, self->maxs, end, self, MASK_PLAYERSOLID).fraction + 0.2f * random();
+	}
+	int s = room[1] > room[0];
+	VectorSet(dodge[me].dir, s ? to[1] : -to[1], s ? -to[0] : to[0], 0);
+	if (getenv("DN_SEE"))   // DODGE temporary
+		gi.dprintf("DODGE %d c%d c%d see %d cover %d dist %.0f\n", (int)level.framenum, me, dodge[me].by, self->bot.see_enemies, dodge[me].has_cover, Distance(self->s.origin, e->s.origin));
+}
+
+// once a think: who fired at it, and was it hit
+static void dodge_tick(edict_t *self, int me)
+{
+	int drop = dodge[me].hp - self->health;
+	dodge[me].hp = self->health;
+	edict_t *a = self->client->attacker;
+	qboolean hit = drop >= 8 && a && a->client && a != self && a->inuse && !OnSameTeam(self, a);     // (less is bleeding)
+	if (hit) {
+		dodge[me].hurt_at = level.framenum;
+		dodge[me].hurt_by = a - g_edicts;
+	}
+	float p = gi.cvar("bot_undershot", "1", 0)->value * (0.5f + 0.04f * BOTLIB_SkillLevel(self));
+	if (p <= 0 || (level.framenum < dodge[me].until + HZ / 2 && level.framenum >= dodge[me].from - 2))
+		return;
+	const char *ab = getenv("DN_DODGE");   // A/B temporary: only this team
+	if (ab && self->client->resp.team != atoi(ab))
+		return;
+	int mine = self->client->weapon ? self->client->weapon->typeNum : 0;
+	for (int c = 1; c <= game.maxclients && c <= MAX_CLIENTS; c++) {
+		edict_t *e = g_edicts + c;
+		if (e == self || !e->inuse || !e->client || !IS_ALIVE(e) || e->solid == SOLID_NOT || OnSameTeam(self, e) || !e->client->weapon)
+			continue;
+		qboolean firing = e->client->weaponstate == WEAPON_FIRING || e->client->weaponstate == WEAPON_BURSTING;
+		if (!firing)
+			continue;
+		if (dodge_fire_seen[c] < level.framenum - 1 || dodge_fire_seen[c] > level.framenum)
+			dodge_fire_from[c] = level.framenum;
+		dodge_fire_seen[c] = level.framenum;
+		int tn = e->client->weapon->typeNum;
+		if (tn == KNIFE_NUM || tn == GRENADE_NUM)
+			continue;
+		// the shot's own frame (the rest of FIRING is the gun's working),
+		// but for the automatics
+		if (level.framenum - dodge_fire_from[c] > 1 && tn != M4_NUM && tn != MP5_NUM)
+			continue;
+		if (self->bot.see_enemies && (mine == M4_NUM || mine == MP5_NUM) && tn != SNIPER_NUM)
+			continue;
+		vec3_t eye = { e->s.origin[0], e->s.origin[1], e->s.origin[2] + e->viewheight }, to, fwd;
+		VectorSubtract(self->s.origin, eye, to);
+		float d = VectorNormalize(to);
+		AngleVectors(e->client->v_angle, fwd, NULL, NULL);
+		if (DotProduct(fwd, to) < cosf(max(DEG2RAD(3), atanf(40 / max(d, 40.0f)))))
+			continue;
+		vec3_t at = { self->s.origin[0], self->s.origin[1], self->s.origin[2] + 8 };
+		if (!(hit && a == e) && gi.trace(eye, NULL, NULL, at, e, MASK_SOLID).fraction < 1)
+			continue;
+		if (random() < p)
+			dodge_start(self, me, e);
+		else
+			dodge[me].from = dodge[me].until = level.framenum + 1;      // this one stood: no new roll for half a second
+		return;
+	}
+}
+
 qboolean BOTLIB_CoverActive(edict_t *self)
 {
 	int me = self - g_edicts;
-	return me >= 1 && me <= MAX_CLIENTS && level.framenum < burst[me].cover_until && level.framenum >= burst[me].cover_until - 4 * HZ;
+	return me >= 1 && me <= MAX_CLIENTS && (dodge_on(self) || (level.framenum < burst[me].cover_until && level.framenum >= burst[me].cover_until - 4 * HZ));
 }
 
 void BOTLIB_BurstTick(edict_t *self, bot_input_t *bi, usercmd_t *ucmd)
@@ -749,7 +875,26 @@ void BOTLIB_BurstTick(edict_t *self, bot_input_t *bi, usercmd_t *ucmd)
 static qboolean fg_cover_run(edict_t *self, int me, float yaw, usercmd_t *ucmd)
 {
 	vec3_t to;
-	if (burst[me].has_cover) {
+	if (dodge_on(self)) {
+		qboolean cover = dodge[me].has_cover;
+		if (cover) {
+			VectorSubtract(dodge[me].cover, self->s.origin, to);
+			to[2] = 0;
+			if (VectorNormalize(to) < 24)
+				return false;       // there
+			cover = fg_rush_floor(self, to);
+		}
+		if (!cover) {
+			VectorCopy(dodge[me].dir, to);
+			vec3_t end;
+			VectorMA(self->s.origin, 24, to, end);
+			if (gi.trace(self->s.origin, self->mins, self->maxs, end, self, MASK_PLAYERSOLID).fraction < 1 || !fg_rush_floor(self, to)) {
+				// a wall or a drop that side: the other
+				VectorNegate(to, to);
+				VectorCopy(to, dodge[me].dir);
+			}
+		}
+	} else if (burst[me].has_cover) {
 		VectorSubtract(burst[me].cover, self->s.origin, to);
 		to[2] = 0;
 		if (VectorNormalize(to) < 24)
@@ -771,6 +916,15 @@ static qboolean fg_cover_run(edict_t *self, int me, float yaw, usercmd_t *ucmd)
 	ucmd->forwardmove = keys * DotProduct(wish, forward);
 	ucmd->sidemove = keys * DotProduct(wish, right);
 	return true;
+}
+
+// the same with nobody in sight: the view is whatever it was turned to
+qboolean BOTLIB_DodgeRun(edict_t *self, bot_input_t *bi, usercmd_t *ucmd)
+{
+	int me = self - g_edicts;
+	if (!dodge_on(self) || self->bot.see_enemies || self->waterlevel > 1 || self->client->leg_damage || self->solid == SOLID_NOT)
+		return false;
+	return fg_cover_run(self, me, bi->viewangles[YAW], ucmd);
 }
 
 qboolean BOTLIB_FightRun(edict_t *self, bot_input_t *bi, usercmd_t *ucmd)
@@ -1274,6 +1428,8 @@ void BOTLIB_KnowUpdate(edict_t *self)
 	int me = self - g_edicts;
 	if (!teamplay->value || !team_round_going || me < 1 || me > KM_MAX || !self->client || self->health <= 0)
 		return;
+	if (me <= MAX_CLIENTS)
+		dodge_tick(self, me);
 	vec3_t eyes = { self->s.origin[0], self->s.origin[1], self->s.origin[2] + self->viewheight };
 	for (int c = 1; c <= game.maxclients && c <= KM_MAX; c++) {
 		edict_t *e = g_edicts + c;
@@ -1662,7 +1818,21 @@ void BOTLIB_LookField(edict_t *self, bot_input_t *bi, usercmd_t *ucmd)
 		return;
 	vec3_t ang, threat;
 	float tw = 0;
-	qboolean heard = op_heard(self, ang);
+	qboolean heard = false;
+	int hb = hurt_by_unseen(self);
+	if (hb && hb <= KM_MAX && km[me][hb].at) {
+		// hit from where it is not looking: round to where it came from
+		vec3_t eyes = { self->s.origin[0], self->s.origin[1], self->s.origin[2] + self->viewheight }, dir;
+		VectorSubtract(km[me][hb].o, eyes, dir);
+		dir[2] += 22;
+		vectoangles(dir, ang);
+		if (ang[PITCH] > 180)
+			ang[PITCH] -= 360;
+		op_heard_at[me] = level.framenum + 1;      // (the flick)
+		heard = true;
+	}
+	if (!heard)
+		heard = op_heard(self, ang);
 	if (!heard) {
 		qboolean field = lf_view(self->s.origin, lf_oct(self->velocity[0], self->velocity[1]), op_side_now(self), ang);
 		qboolean way = tv_view(self, threat, &tw);
@@ -2287,6 +2457,11 @@ static qboolean op_play_on(edict_t *self, int me, const op_run_t *r, int t)
 	op_bot[me].hp = self->health;
 	if (!self->bot.see_enemies) {
 		op_bot[me].seen_at = 0;
+		// hit by a man it does not see: no playing on, the player's view
+		// (and its back to him) with it. Shot at: off the spot - but a
+		// round's opening runs on, it is moving
+		if (self->groundentity && (hurt_by_unseen(self) || (op_bot[me].run >= op.nopen && dodge_on(self))))
+			return false;
 		return true;
 	}
 	if (!op_bot[me].seen_at) {
@@ -3983,6 +4158,8 @@ static qboolean op_active(edict_t *self, int me)
 	if (op_bot[me].run < 0) {
 		if (lights_camera_action > 0)
 			op_choose(self, me);
+		else if (hurt_by_unseen(self) || dodge_on(self))
+			return false;       // its own feet and view for the moment
 		else
 			fl_choose(self, me);
 		if (op_bot[me].run < 0)

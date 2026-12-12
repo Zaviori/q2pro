@@ -1059,7 +1059,8 @@ void BOTLIB_BotInputToUserCommand(edict_t* ent, bot_input_t* bi, usercmd_t* ucmd
 		BOTLIB_ViewWatch(ent, bi, ucmd);                        // nor its back to a man it just saw
 		ucmd->angles[YAW] = ANGLE2SHORT(bi->viewangles[YAW]);
 		ucmd->angles[PITCH] = ANGLE2SHORT(bi->viewangles[PITCH]);
-		BOTLIB_CrouchField(ent, ucmd);          // and crouched where they crouch
+		if (!BOTLIB_DodgeRun(ent, bi, ucmd))    // just shot at: off the spot
+			BOTLIB_CrouchField(ent, ucmd);      // and crouched where they crouch
 	}
 
 	// an M4 or MP5 in a fight: down into a crouch and no shot in the air,
@@ -1211,10 +1212,20 @@ void BOTLIB_BotInputToUserCommand(edict_t* ent, bot_input_t* bi, usercmd_t* ucmd
 			// on itself in 34% of fight frames, players' 12%)
 			static float drift_y[MAX_CLIENTS + 1], drift_p[MAX_CLIENTS + 1];
 			int me = ent - g_edicts;
-			float u1 = max(random(), 1e-6f), u2 = random();
+			// (u1 drawn once, then limited: max() is a macro and called
+			// random() twice - 0 the second time, about once in 33000 fight
+			// frames, made the drift infinite, then not a number for good:
+			// from there on the bot's view went to 0 0 and its keys to none
+			// whenever it had a man in sight, crouched with its back to him.
+			// Five of seven had it after a night up, 12 Dec 2026)
+			float u1 = random(), u2 = random();
+			if (u1 < 1e-6f)
+				u1 = 1e-6f;
 			float r = sqrtf(-2 * logf(u1));
 			float ky = 0, kp = 0;
 			if (me >= 1 && me <= MAX_CLIENTS) {
+				if (!isfinite(drift_y[me]) || !isfinite(drift_p[me]))
+					drift_y[me] = drift_p[me] = 0;
 				float ny = drift_y[me] * 0.85f + sd * 0.5f * r * cosf(2 * M_PI * u2);
 				float np = drift_p[me] * 0.85f + sd * 0.25f * r * sinf(2 * M_PI * u2);
 				ky = ny - drift_y[me];
@@ -1240,6 +1251,21 @@ void BOTLIB_BotInputToUserCommand(edict_t* ent, bot_input_t* bi, usercmd_t* ucmd
 			ucmd->angles[YAW] = ANGLE2SHORT(bi->viewangles[YAW]);
 			ucmd->angles[PITCH] = ANGLE2SHORT(bi->viewangles[PITCH]);
 		}
+	}
+
+	// never a view that is not a number: it is sent as 0 0 and takes the
+	// keys with it - the view it has, said once a minute
+	if (!isfinite(bi->viewangles[YAW]) || !isfinite(bi->viewangles[PITCH])) {
+		static int said_at;
+		if (!said_at || level.framenum - said_at > 60 * HZ || level.framenum < said_at) {
+			said_at = level.framenum;
+			gi.dprintf("BADVIEW %s: view not a number, held\n", ent->client->pers.netname);
+		}
+		bi->viewangles[YAW] = ent->client->v_angle[YAW];
+		bi->viewangles[PITCH] = ent->client->v_angle[PITCH];
+		ucmd->angles[YAW] = ANGLE2SHORT(bi->viewangles[YAW]);
+		ucmd->angles[PITCH] = ANGLE2SHORT(bi->viewangles[PITCH]);
+		ucmd->forwardmove = ucmd->sidemove = 0;
 	}
 
 	// the view as a hand on a mouse turns it: the bot library snaps it
@@ -2174,7 +2200,7 @@ void BOTLIB_ViewWatch(edict_t *self, bot_input_t *bi, usercmd_t *ucmd)
 {
 	int me = self - g_edicts;
 	float secs = gi.cvar("bot_watch", "3", 0)->value;
-	if (me < 1 || me > MAX_CLIENTS || secs <= 0 || self->bot.see_enemies || !IS_ALIVE(self) || corner[me].on ||
+	if (me < 1 || me > MAX_CLIENTS || secs <= 0 || self->bot.see_enemies || !IS_ALIVE(self) || corner[me].on || BOTLIB_HurtTurn(self) ||
 		!corner[me].seen_at || level.framenum < corner[me].seen_at || level.framenum - corner[me].seen_at > secs * HZ)
 		return;
 	edict_t *h = g_edicts + corner[me].him;
