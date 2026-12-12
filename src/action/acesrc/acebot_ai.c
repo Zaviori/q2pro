@@ -1379,7 +1379,12 @@ qboolean BOTLIB_FindEnemy(edict_t *self)
 				qboolean noticed = bot_notices(self, players[i]);
 				if (noticed)
 					BOTLIB_KnowSeen(self, players[i]);
-				if (noticed && bot_takes_fight(self, players[i])) {
+				// a sniper far off: not fought, out of his sight instead
+				if (noticed && BOTLIB_SniperFar(self, players[i])) {
+					BOTLIB_SniperShun(self, players[i]);
+					if (self->enemy == players[i])
+						self->enemy = NULL;
+				} else if (noticed && bot_takes_fight(self, players[i])) {
 					weight += VISIBLE_WEIGHT + INFRONT_WEIGHT;
 					int him = players[i] - g_edicts;
 					if (me_num >= 1 && me_num < MAX_EDICTS_BOTS && him >= 0 && him < MAX_EDICTS_BOTS)

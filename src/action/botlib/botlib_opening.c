@@ -622,9 +622,12 @@ static struct { int shots, len, hold_until, cover_until; vec3_t cover; qboolean 
  * rifle, whose fight that is, nor on a roof (its rules hold there)
  */
 static qboolean roof_on(edict_t *self);
+static int shy_of(edict_t *self);
 static qboolean glimpse_closein(edict_t *self, int me)
 {
 	float gr = gi.cvar("bot_glimpse_range", "1000", 0)->value;
+	if (!self->bot.see_enemies && shy_of(self))
+		return true;        // after the sniper it would not fight from afar
 	if (gr <= 0 || self->bot.see_enemies)
 		return false;
 	if (level.framenum < burst[me].closein_until && level.framenum >= burst[me].closein_until - 8 * HZ)
@@ -789,6 +792,91 @@ static void dodge_tick(edict_t *self, int me)
 			dodge[me].from = dodge[me].until = level.framenum + 1;      // this one stood: no new roll for half a second
 		return;
 	}
+}
+
+/*
+ * A sniper rifle far off is no fight for anything but another: past
+ * "bot_snipershy_range" (800) a bot without one does not take the man
+ * with it on ("bot_snipershy", 1) - it gets out of his sight and goes
+ * round to him over the players' pieces, keeping out of his view where
+ * it can, to fight him close. Sniped at 1100-1560 units the bots crouched
+ * and shot back, or stood (9 of 9 kills past 700, 12 Dec 2026). The
+ * exceptions: a teammate in his sight within 500 of him - then, with the
+ * chance "bot_snipershy_help" (0.35), it shoots - and a leg shot bot,
+ * which can not get away. A fight begun closer is kept to 150 further.
+ */
+#define SHY_KEEP    (8 * HZ)    // it goes for him this long after it last saw him
+static struct {
+	int     at, him;            // when it last shunned him
+	int     ran_at;             // the last run out of his sight
+	int     plan_at;            // no new plan before
+	int     help_at, help_him;  // the roll for helping a teammate
+	qboolean help;
+} shy[MAX_CLIENTS + 1];
+
+qboolean BOTLIB_SniperFar(edict_t *self, edict_t *e)
+{
+	static cvar_t *on, *range, *helps;
+	int me = self - g_edicts;
+	if (!on) {
+		on = gi.cvar("bot_snipershy", "1", 0);
+		range = gi.cvar("bot_snipershy_range", "800", 0);
+		helps = gi.cvar("bot_snipershy_help", "0.35", 0);
+	}
+	if (on->value <= 0 || me < 1 || me > MAX_CLIENTS || !teamplay->value || !team_round_going || !e || !e->inuse || !e->client ||
+		!e->client->weapon || e->client->weapon->typeNum != SNIPER_NUM || !self->client || !self->client->weapon ||
+		self->client->weapon->typeNum == SNIPER_NUM || self->client->leg_damage)
+		return false;
+	if (Distance(self->s.origin, e->s.origin) < range->value + (self->enemy == e ? 150 : 0))
+		return false;
+	int him = e - g_edicts;
+	for (int c = 1; c <= game.maxclients && c <= MAX_CLIENTS; c++) {
+		edict_t *t = g_edicts + c;
+		if (c == me || !t->inuse || !t->client || !IS_ALIVE(t) || t->solid == SOLID_NOT || !OnSameTeam(self, t) ||
+			Distance(t->s.origin, e->s.origin) > 500 || !visible(t, e, MASK_SOLID))
+			continue;
+		if (shy[me].help_him != him || level.framenum - shy[me].help_at > 4 * HZ || level.framenum < shy[me].help_at) {
+			shy[me].help_him = him;
+			shy[me].help = random() < helps->value;
+		}
+		shy[me].help_at = level.framenum;
+		if (shy[me].help && getenv("DN_SEE"))   // SHY temporary
+			gi.dprintf("SHYHELP %d c%d c%d\n", (int)level.framenum, me, him);
+		return !shy[me].help;
+	}
+	return true;
+}
+
+// goes for a sniper it shunned: his number, 0 none
+static int shy_of(edict_t *self)
+{
+	int me = self - g_edicts;
+	if (me < 1 || me > MAX_CLIENTS || !shy[me].at || level.framenum < shy[me].at || level.framenum - shy[me].at > SHY_KEEP)
+		return 0;
+	edict_t *e = g_edicts + shy[me].him;
+	if (!e->inuse || !e->client || !IS_ALIVE(e) || e->solid == SOLID_NOT || !self->client->weapon || self->client->weapon->typeNum == SNIPER_NUM)
+		return 0;
+	return shy[me].him;
+}
+
+// a frame in his sight: out of it, unless it is on its way round already
+void BOTLIB_SniperShun(edict_t *self, edict_t *e)
+{
+	int me = self - g_edicts;
+	if (me < 1 || me > MAX_CLIENTS)
+		return;
+	if (getenv("DN_SEE") && (shy[me].him != e - g_edicts || level.framenum - shy[me].at > HZ))   // SHY temporary
+		gi.dprintf("SHY %d c%d c%d dist %.0f\n", (int)level.framenum, me, (int)(e - g_edicts), Distance(self->s.origin, e->s.origin));
+	shy[me].at = level.framenum;
+	shy[me].him = e - g_edicts;
+	if (op_bot[me].plan_n && op_bot[me].run >= 0)
+		return;
+	// run for cover - then a moment for the way round to be found, not
+	// back and forth in the open
+	if (level.framenum < dodge[me].until || (shy[me].ran_at && level.framenum - shy[me].ran_at < 5 * HZ / 2 && level.framenum >= shy[me].ran_at))
+		return;
+	shy[me].ran_at = level.framenum;
+	dodge_start(self, me, e);
 }
 
 qboolean BOTLIB_CoverActive(edict_t *self)
@@ -2460,6 +2548,8 @@ static qboolean op_play_on(edict_t *self, int me, const op_run_t *r, int t)
 		// hit by a man it does not see: no playing on, the player's view
 		// (and its back to him) with it. Shot at: off the spot - but a
 		// round's opening runs on, it is moving
+		if (op_bot[me].plan_n && shy_of(self))
+			return true;        // on its way round to a sniper: not stopped for his shots
 		if (self->groundentity && (hurt_by_unseen(self) || (op_bot[me].run >= op.nopen && dodge_on(self))))
 			return false;
 		return true;
@@ -3366,7 +3456,8 @@ static qboolean roof_threat(edict_t *self, vec3_t at, qboolean *mate_fights)
 		edict_t *e = g_edicts + c;
 		vec3_t o;
 		int age;
-		if (km_enemy(self, e) && km_where(self, c, o, &age, NULL) && age < best_age && Distance(o, self->s.origin) < range) {
+		if (km_enemy(self, e) && km_where(self, c, o, &age, NULL) && age < best_age && Distance(o, self->s.origin) < range &&
+			!BOTLIB_SniperFar(self, e)) {       // (no peek at a sniper far off)
 			best_age = age;
 			VectorCopy(o, at);
 			him = c;
@@ -3592,6 +3683,8 @@ static void roof_dump(void)     // ROOF temporary: the roof nodes, for the analy
 	gi.dprintf("ROOFDBG nodes %d hit %d sky %d roofs %d\n", numnodes, hit, sky, roofs);
 }
 
+#define PL_CLOSE        550
+static qboolean pl_sees(const vec3_t from, const vec3_t to);
 static qboolean fl_choose(edict_t *self, int me)
 {
 	roof_dump();
@@ -3861,9 +3954,19 @@ static qboolean fl_choose(edict_t *self, int me)
 		;
 	else if (nc > 1 && pb_on())
 		pick = pb_pick(cand, nc);
-	else if (nc)
+	else if (nc) {
 		pick = cand[rand() % nc];
-	else if (nn) {
+		// after a sniper: one not ending in his view far off, if a few tries find it
+		vec3_t so, end;
+		int him = shy_of(self);
+		if (him && km_where(self, him, so, NULL, NULL))
+			for (int tries = 0; tries < 8; tries++) {
+				op_origin(&op.runs[pick].f[op.runs[pick].n - 1], end);
+				if (Distance(end, so) < PL_CLOSE || !pl_sees(end, so))
+					break;
+				pick = cand[rand() % nc];
+			}
+	} else if (nn) {
 		// the nearest few that can be walked to in a straight line
 		for (int tries = 0; tries < 6 && pick < 0; tries++) {
 			int best = -1;
@@ -3962,7 +4065,17 @@ static qboolean pl_sees(const vec3_t from, const vec3_t to)
 	return tr.fraction == 1;
 }
 
+static qboolean pl_make(edict_t *self, edict_t *enemy, const vec3_t at, qboolean close);
+
 qboolean BOTLIB_PlanFlank(edict_t *self, edict_t *enemy)
+{
+	return pl_make(self, enemy, enemy ? enemy->s.origin : vec3_origin, false);
+}
+
+// close: not a flank but a way up to him (PL_CLOSE), from any side, dear
+// where he sees it, the middles of the pieces too; with none all the way,
+// the nearest place out of his sight that gains 300 on him
+static qboolean pl_make(edict_t *self, edict_t *enemy, const vec3_t at, qboolean close)
 {
 	int me = self - g_edicts;
 	if (me < 1 || me > MAX_CLIENTS || !op.cell_key || op.count <= op.nopen || !enemy)
@@ -3997,8 +4110,10 @@ qboolean BOTLIB_PlanFlank(edict_t *self, edict_t *enemy)
 	pl_round++;
 
 	vec3_t e, side;
-	VectorCopy(enemy->s.origin, e);
+	VectorCopy(at, e);
 	VectorSubtract(self->s.origin, e, side);
+	float part_d = VectorLength(side) - 300;
+	int part = -1;
 	side[2] = 0;
 	VectorNormalize(side);
 	float cos_flank = cosf(DEG2RAD(PL_FLANK_ANGLE));
@@ -4019,10 +4134,29 @@ qboolean BOTLIB_PlanFlank(edict_t *self, edict_t *enemy)
 					if (hn >= (int)q_countof(heap) - 1)
 						break;
 					pl_stamp[i] = pl_round;
-					pl_cost[i] = 1;
+					float c0 = 1;
+					if (close) {
+						// the first one too: hidden rather than not, and one it can get to
+						// (a third of the plans ended on the way to their start)
+						vec3_t m;
+						if ((fabsf(a0[0] - self->s.origin[0]) > FL_START_XY / 2 || fabsf(a0[1] - self->s.origin[1]) > FL_START_XY / 2) && !fl_walkable(self, a0))
+							continue;
+						op_origin(&op.runs[i].f[op.runs[i].n - 1], m);
+						pl_seen[i] = pl_sees(m, e) ? 2 : 1;
+						op_origin(&op.runs[i].f[op.runs[i].n / 3], m);
+						if (pl_sees(m, e)) {
+							c0 += PL_SEEN_COST;
+							if (pl_seen[i] == 1)
+								pl_seen[i] = 3;
+						}
+						if (pl_seen[i] == 2)
+							c0 += 2 * PL_SEEN_COST;
+						pl_stamp2[i] = pl_round;
+					}
+					pl_cost[i] = c0;
 					pl_parent[i] = -1;
 					pl_depth[i] = 1;
-					pl_push(heap, &hn, 1, i);
+					pl_push(heap, &hn, c0, i);
 				}
 			}
 
@@ -4040,7 +4174,16 @@ qboolean BOTLIB_PlanFlank(edict_t *self, edict_t *enemy)
 		float dz = d[2];
 		d[2] = 0;
 		float dist = VectorNormalize(d);
-		if (dist >= PL_NEAR && dist <= PL_FAR && fabsf(dz) < 200 && DotProduct(d, side) <= cos_flank &&
+		if (close) {
+			if (dist <= PL_CLOSE && fabsf(dz) < 300) {
+				goal = a;
+				break;
+			}
+			if (dist < part_d && (pl_stamp2[a] == pl_round ? pl_seen[a] != 2 : !pl_sees(end, e))) {
+				part_d = dist;
+				part = a;
+			}
+		} else if (dist >= PL_NEAR && dist <= PL_FAR && fabsf(dz) < 200 && DotProduct(d, side) <= cos_flank &&
 			(pl_stamp2[a] == pl_round ? pl_seen[a] == 2 : pl_sees(end, e))) {
 			goal = a;
 			break;
@@ -4063,9 +4206,14 @@ qboolean BOTLIB_PlanFlank(edict_t *self, edict_t *enemy)
 						vec3_t bend;
 						op_origin(&op.runs[b].f[op.runs[b].n - 1], bend);
 						pl_seen[b] = pl_sees(bend, e) ? 2 : 1;
+						if (close && pl_seen[b] == 1) {
+							op_origin(&op.runs[b].f[op.runs[b].n / 2], bend);
+							if (pl_sees(bend, e))
+								pl_seen[b] = 3;     // (its middle only: dear, its end good to stop at)
+						}
 						pl_stamp2[b] = pl_round;
 					}
-					float c = it.c + 1 + (pl_seen[b] == 2 ? PL_SEEN_COST : 0);
+					float c = it.c + 1 + (pl_seen[b] >= 2 ? (close ? 2 : 1) * PL_SEEN_COST : 0);
 					if (pl_stamp[b] == pl_round && pl_cost[b] <= c)
 						continue;
 					if (hn >= (int)q_countof(heap) - 1)
@@ -4078,6 +4226,8 @@ qboolean BOTLIB_PlanFlank(edict_t *self, edict_t *enemy)
 				}
 			}
 	}
+	if (goal < 0)
+		goal = part;
 	if (goal < 0) {
 		if (getenv("DN_SEE"))   // SEE temporary
 			gi.dprintf("FLANK c%d none (%d expanded)\n", me, expanded);
@@ -4111,7 +4261,8 @@ static void pl_end(edict_t *self, int me, const char *why)
 	if (!op_bot[me].plan_n)
 		return;
 	if (getenv("DN_SEE"))   // SEE temporary
-		gi.dprintf("FLANKEND %d c%d %s at piece %d of %d\n", (int)level.framenum, me, why, op_bot[me].plan_i + 1, op_bot[me].plan_n);
+		gi.dprintf("FLANKEND %d c%d %s at piece %d of %d shy %d see %d c%d w %d dist %.0f\n", (int)level.framenum, me, why, op_bot[me].plan_i + 1, op_bot[me].plan_n, shy_of(self), self->bot.see_enemies,
+			self->enemy ? (int)(self->enemy - g_edicts) : 0, self->enemy && self->enemy->client && self->enemy->client->weapon ? self->enemy->client->weapon->typeNum : 0, self->enemy ? Distance(self->s.origin, self->enemy->s.origin) : 0);
 	if (op_bot[me].plan_enemy)
 		BOTLIB_SenseClearAvoid(self, op_bot[me].plan_enemy);
 	op_bot[me].plan_n = 0;
@@ -4137,6 +4288,22 @@ qboolean BOTLIB_OpeningActive(edict_t *self)
 	return answer[me];
 }
 
+// the way round to the sniper it would not fight from afar: looked for
+// once half a second, from where it last saw him (or heard of him)
+static qboolean shy_try(edict_t *self, int me)
+{
+	int him = shy_of(self);
+	vec3_t o;
+	if (!him || self->bot.see_enemies || !self->groundentity || BOTLIB_MoveBusy(self) || level.framenum < shy[me].plan_at ||
+		!km_where(self, him, o, NULL, NULL) || Distance(o, self->s.origin) < PL_CLOSE)
+		return false;
+	shy[me].plan_at = level.framenum + HZ / 2 + rand() % 3;
+	qboolean ok = pl_make(self, g_edicts + him, o, true);
+	if (getenv("DN_SEE"))   // SHY temporary
+		gi.dprintf("SHYPLAN %d c%d c%d dist %.0f %s\n", (int)level.framenum, me, him, Distance(o, self->s.origin), ok ? "goes" : "none");
+	return ok;
+}
+
 static qboolean op_active(edict_t *self, int me)
 {
 
@@ -4160,13 +4327,15 @@ static qboolean op_active(edict_t *self, int me)
 			op_choose(self, me);
 		else if (hurt_by_unseen(self) || dodge_on(self))
 			return false;       // its own feet and view for the moment
+		else if (shy_try(self, me))
+			return true;
 		else
 			fl_choose(self, me);
 		if (op_bot[me].run < 0)
 			return false;
 	}
 
-	if (!op_bot[me].push_from && op_push(self, me) && !self->bot.see_enemies) {
+	if (!op_bot[me].push_from && op_push(self, me) && !self->bot.see_enemies && !(op_bot[me].plan_n && shy_of(self))) {
 		op_let_go(self, me, "push");    // holding or wandering: go now
 		op_bot[me].retry_at = 0;
 		return false;

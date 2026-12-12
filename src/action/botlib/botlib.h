@@ -448,6 +448,8 @@ void BOTLIB_BurstTick(edict_t *self, bot_input_t *bi, usercmd_t *ucmd);
 qboolean BOTLIB_CoverActive(edict_t *self);
 qboolean BOTLIB_DodgeRun(edict_t *self, bot_input_t *bi, usercmd_t *ucmd);
 qboolean BOTLIB_HurtTurn(edict_t *self);
+qboolean BOTLIB_SniperFar(edict_t *self, edict_t *e);
+void BOTLIB_SniperShun(edict_t *self, edict_t *e);
 qboolean BOTLIB_OpenFireHold(edict_t *self);
 float BOTLIB_CornerAimDist(edict_t *self);    // PSHOT temporary
 void BOTLIB_BlindFireGate(edict_t *self, usercmd_t *ucmd);

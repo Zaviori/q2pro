@@ -2002,6 +2002,10 @@ end_think:
 		ucmd.msec = msec;
 	}
 
+	if (getenv("DN_SEE") && (ucmd.buttons & BUTTON_ATTACK) && self->enemy && self->enemy->client && self->enemy->client->weapon && self->client->weapon &&    // SHY temporary
+		self->enemy->client->weapon->typeNum == SNIPER_NUM && self->client->weapon->typeNum != SNIPER_NUM && Distance(self->s.origin, self->enemy->s.origin) > 800)
+		gi.dprintf("SHYFIRE %d c%d t%d c%d dist %.0f see %d leg %d far %d\n", (int)level.framenum, (int)(self - g_edicts), self->client->resp.team, (int)(self->enemy - g_edicts),
+			Distance(self->s.origin, self->enemy->s.origin), self->bot.see_enemies, self->client->leg_damage, BOTLIB_SniperFar(self, self->enemy));
 	self->nextthink = level.framenum + 1; //(game.framerate / BOT_FPS);
 }
 
@@ -2282,7 +2286,7 @@ void BOTLIB_CornerFire(edict_t *self)
 		if (corner[me].seen_at != level.framenum - 1 || !corner[me].him)
 			return;
 		edict_t *h = g_edicts + corner[me].him;
-		if (!h->inuse || !h->client || !IS_ALIVE(h) || Distance(self->s.origin, h->s.origin) > 1500)
+		if (!h->inuse || !h->client || !IS_ALIVE(h) || Distance(self->s.origin, h->s.origin) > 1500 || BOTLIB_SniperFar(self, h))
 			return;
 		corner[me].on = true;
 		corner[me].until = level.framenum + (int)((0.6f + 0.9f * random()) * HZ);

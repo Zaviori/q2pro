@@ -299,6 +299,35 @@ and `bot_countashuman 0` in the same command - only with nobody on.
   1 s on: 72% (39 cases), 58% before (34), players 42-50%.
 - Temporary: the DODGE print and the `DN_DODGE` gate.
 
+## 12 Dec 2026: no fight with a far sniper
+
+Played against on the server (12:59-13:04, gangsta): the 9 sniper kills
+measured in the demo were at 1088-1560 units but one (723), the bots
+crouching, standing or shooting back with M4s. `bot_snipershy` (1): a bot
+without a sniper rifle does not take on a man with one past
+`bot_snipershy_range` (800; a fight begun closer is kept to 950).
+`BOTLIB_SniperFar` is the test, asked in `BOTLIB_FindEnemy` ahead of every
+shortcut that forces a fight (hurt by him, on its aim, same sighting), in
+botlib_ai.c's hurt-by check and by the roof peeks. Instead
+`BOTLIB_SniperShun` runs it out of his sight (the dodge) and `shy_try`
+plans a way up to where it last saw him over the players' pieces
+(`pl_make` with `close`: to within 550, dear where he sees the way; none
+all the way, the nearest hidden place 300 nearer). It goes on for him 8 s
+after last seeing him.
+
+Exceptions: a teammate in his sight within 500 of him - then it shoots
+with the chance `bot_snipershy_help` (0.35, rolled per fight) - and a leg
+shot bot, which can not get away. Bots with the sniper rifle are as before.
+
+Measured, 4 M4 bots against 2 snipers and 2 M4s, 4 games of 450 s each
+way: killed by a sniper past 800 6 times (rule on) against 26, by a sniper
+at any range 28 against 59; frames firing at one past 800 100 against 517,
+the 51 looked at all being the exceptions; within 700 of him in 12 s after
+51% of the sightings against 40%. Rounds 24-8 against 22-12: no more than
+noise (no snipers and no rule in play gave 12-8 and 6-12). The players
+themselves do shoot at far snipers (55% within 2 s past 800, 20 demos):
+the rule is the user's wish, not the players' numbers.
+
 ## Measuring
 
 `tools/botmatch/` (scripts carry the scratch paths of the session that
