@@ -358,6 +358,40 @@ Local games, 2 x 420 s each way: spins 0.23 against 3.53 a minute, backs
 made 249 of 335 against 271 of 438. One team only, 4 x 500 s: 30 rounds to
 15, all four games.
 
+## 12 Dec 2026: stuck on ladders
+
+From the server demo of 18:25-18:33 (a bot hung 5.3 s half way up one) and a
+drill that has the bots do every ladder of the `.moves` in turn
+(`tools/botmatch/an/ladtest.patch`, `ltab.sh`, `lt.py`; `lad.py` finds the
+stops at ladders in any demo, `oplad.py` the openings' climbs). Found:
+
+- **Openings with a ladder** (283 climbs in 270 of gangsta's 1600) had no
+  ladder code: the bot pushed at the foot till it was let go as "lost".
+  `op_tag_ladders` finds them at the load, `op_ladder` hands the climb to
+  `botlib_moves.c` (`BOTLIB_LadderBegin` / `Run`), the piece's clock waiting
+  (`bot_openladder` 1). Forced to such openings: 55 of 56 up in 1.5 s (the
+  players' 1.5), 28 of 71 before.
+- **A landing part way up, off to the side**: the player movement holds a
+  body to a ladder as long as its view has one ahead, and the view turned to
+  the landing still had. `bot_ladderoff` (1) looks the nearest way that lets
+  go.
+- **Keys before the view had come round** pushed the bot off the ladder:
+  `bot_ladderkeys` (1) works them out from the view it has.
+- **Two on one ladder**: the lower pushed up into the other's feet and
+  neither could move. `bot_ladderwait` (1): the lower one backs down.
+- **The top**: some "got off here" spots are over the ladder, with no
+  foothold; steered at, the bot fell back down. `bot_laddertop` (1) takes
+  floor past the edge. (Always aiming past it was worse: 23 time-outs.)
+- A pole come at from its far side (40 units from where players hold on)
+  was pushed at, not climbed; a climb down was over before it began where
+  the ledge is lower than the hold; dead bots drifting by "failed" ladders,
+  and three failures take one off the paths.
+
+The drill, 300 s: time-outs 9-15 of 770 to 1-2 of 800, falls back down
+20-30 to 7. Ordinary games, 2 x 900 s each way: stops of a second or more at
+a ladder 0 against 3, openings' climbs 9 of 9 against 2 of 8; spins, backs
+and falls as they were.
+
 ## Measuring
 
 `tools/botmatch/` (scripts carry the scratch paths of the session that

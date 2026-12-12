@@ -1,0 +1,86 @@
+diff --color -ru a/src/action/acesrc/acebot_ai.c b/src/action/acesrc/acebot_ai.c
+--- a/src/action/acesrc/acebot_ai.c	2026-12-12 20:10:45.520503088 +0000
++++ b/src/action/acesrc/acebot_ai.c	2026-12-12 20:10:45.520503088 +0000
+@@ -1271,6 +1271,7 @@
+ 	const int INFRONT_WEIGHT = 50;
+ 	const int VISIBLE_WEIGHT = 100;
+ 	edict_t	*bestenemy = NULL;
++	if (getenv("DN_LADTEST")) return false;   // LADTEST temporary
+ 	vec3_t eyes, enemy_eyes;
+ 	VectorCopy(self->s.origin, eyes);
+ 	eyes[2] += self->viewheight; // Get our eye level (standing and crouching)
+diff --color -ru a/src/action/botlib/botlib_ai.c b/src/action/botlib/botlib_ai.c
+--- a/src/action/botlib/botlib_ai.c	2026-12-12 20:10:45.520503088 +0000
++++ b/src/action/botlib/botlib_ai.c	2026-12-12 20:10:45.520503088 +0000
+@@ -738,6 +738,7 @@
+ 	// keys, so none of the bot library's launches and velocity writes
+ 	// or a player's whole round opening played back (botlib_opening.c)
+ 	qboolean opening = BOTLIB_OpeningActive(ent);
++	if (getenv("DN_LADTEST")) { opening = false; bi->actionflags &= ~ACTION_HOLDPOS; }   // LADTEST temporary
+ 	qboolean special_move = !opening && BOTLIB_MoveActive(ent);
+ 	if (getenv("DN_POS") && BOTLIB_MoveBusy(ent))    // MVF temporary
+ 		gi.dprintf("MVF %d c%d opening %d special %d gnd %d vz %.0f up %d\n", (int)level.framenum, (int)(ent - g_edicts), opening, special_move, ent->groundentity != NULL, ent->velocity[2], ucmd->upmove);
+diff --color -ru a/src/action/botlib/botlib_moves.c b/src/action/botlib/botlib_moves.c
+--- a/src/action/botlib/botlib_moves.c	2026-12-12 20:10:45.520503088 +0000
++++ b/src/action/botlib/botlib_moves.c	2026-12-12 20:10:45.520503088 +0000
+@@ -480,6 +480,40 @@
+ 	mv_load();
+ 	if (!mv.count)
+ 		return false;
++	if (getenv("DN_LADTEST")) {     // LADTEST temporary: every ladder of the .moves, one after the other
++		static int next_at[MAX_CLIENTS + 1], cur;
++		if (mv_bot[me].move < 0 && level.framenum > 80) {
++			if (!next_at[me])
++				next_at[me] = level.framenum + 8;     // where it is 0.8 s after
++			if (level.framenum < next_at[me])
++				return false;
++			if (cur > 0)
++				gi.dprintf("LTAFTER c%d at %.0f %.0f %.0f gnd %d\n", me, ent->s.origin[0], ent->s.origin[1], ent->s.origin[2], ent->groundentity != NULL);
++			next_at[me] = 0;
++			for (int n = 0; n < 4000; n++) {
++				cur = (cur + 1) % mv.count;
++				if (mv.moves[cur].kind == BOT_MOVE_JUMP)
++					continue;
++				qboolean busy = false;
++				for (int q = 1; q <= game.maxclients; q++)
++					if (q != me && g_edicts[q].inuse && g_edicts[q].health > 0 && g_edicts[q].solid != SOLID_NOT && mv_dist_xy(g_edicts[q].s.origin, mv.moves[cur].a) < 300)
++						busy = true;
++				if (!busy)
++					break;
++			}
++			const bot_move_t *t = &mv.moves[cur];
++			VectorCopy(nodes[t->from].origin, ent->s.origin);
++			VectorClear(ent->velocity);
++			ent->health = 100;
++			ent->client->leg_damage = 0;
++			gi.linkentity(ent);
++			memset(&mv_bot[me], 0, sizeof(mv_bot[me]));
++			mv_bot[me].move = cur;
++			mv_bot[me].phase = t->kind == BOT_MOVE_LADDER_UP ? MV_CLIMB : MV_DESCEND;
++			mv_bot[me].started = level.framenum;
++			return true;
++		}
++	}
+ 	if (mv_bot[me].move >= 0) {
+ 		const bot_move_t *m = &mv.moves[mv_bot[me].move];
+ 		int limit = (m->kind == BOT_MOVE_JUMP ? MV_JUMP_TIME : MV_LADDER_TIME) * HZ;
+diff --color -ru a/src/action/botlib/botlib_opening.c b/src/action/botlib/botlib_opening.c
+--- a/src/action/botlib/botlib_opening.c	2026-12-12 20:10:45.520503088 +0000
++++ b/src/action/botlib/botlib_opening.c	2026-12-12 20:10:45.520503088 +0000
+@@ -2967,6 +2967,16 @@
+ 			continue;       // too hard a one for its skill
+ 		cand[nc++] = i;
+ 	}
++	if (getenv("DN_OPLAD")) {    // OPLAD temporary: the openings with a ladder in them only
++		int m = 0;
++		for (int c = 0; c < nc; c++)
++			if (op.runs[cand[c]].lad[0][0])
++				cand[m++] = cand[c];
++		if (m) {
++			cand[0] = cand[rand() % m];
++			nc = 1;
++		}
++	}
+ 	if (!nc)
+ 		return;
+ 	nc = op_by_side(self, cand, NULL, nc, gi.cvar("bot_sidepaths", "1", 0)->value);

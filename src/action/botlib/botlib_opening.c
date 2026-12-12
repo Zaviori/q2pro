@@ -46,6 +46,7 @@ typedef struct {
 	signed char side;       // where the enemy spawned that round: index into op.side, -1 unknown
 	byte        hurt;       // a fall in it fast enough to hurt (over ~520 u/s down)
 	byte        role;       // openings: OPR_RUSH, OPR_HOLD, OPR_SNIPE (0 unknown) - op_rate_roles
+	short       lad[2][3];  // openings: its ladders, the first frame on it, the last, the first off it on a floor (0 none) - op_tag_ladders
 	short       climb_t;    // the frame its first climb takes off (a jump landing over 48 up), -1 none
 } op_run_t;
 
@@ -113,6 +114,8 @@ static struct {
 	vec3_t  roof_at;
 	qboolean chain_on;
 	vec3_t  ledge_at;
+	int     lad, lad_until; // the opening's ladder it is on (1-2, 0 none), given up then
+	int     lad_done;       // ladders of it behind the bot
 } op_bot[MAX_CLIENTS + 1];
 static void op_shift(edict_t *self, int me, int t, vec3_t out);
 
@@ -2179,6 +2182,67 @@ static int op_cmp_float(const void *a, const void *b)
 
 // where a piece's first climb takes off: on the ground, then in the air
 // till a landing more than 48 over the takeoff (no single jump does it)
+/*
+ * The ladders in the openings (285 of gangsta's 1600 go up one): the flows
+ * leave them out, but an opening runs through them, and its feet and view
+ * alone do not climb - the bot stood pushing at the foot until it was let
+ * go. Found here, climbed by botlib_moves.c's ladder (op_ladder).
+ */
+static qboolean op_at_ladder(const op_frame_t *f)
+{
+	static const vec3_t mins = { -16, -16, -24 }, maxs = { 16, 16, 32 };
+	for (int k = 0; k < 4; k++) {
+		// from a unit back: his place is rounded to whole units here, and
+		// against the ladder that is in it
+		vec3_t d = { k == 0 ? 1 : k == 1 ? -1 : 0, k == 2 ? 1 : k == 3 ? -1 : 0, 0 }, o = { f->o[0], f->o[1], f->o[2] }, to;
+		VectorMA(o, 4, d, to);
+		VectorMA(o, -1, d, o);
+		// (what it hits says ladder: the solid leaf it lies in does not, and
+		// a trace for ladders alone finds none)
+		trace_t tr = gi.trace(o, (float *)mins, (float *)maxs, to, NULL, MASK_PLAYERSOLID);
+		if (tr.fraction < 1 && (tr.contents & CONTENTS_LADDER))
+			return true;
+	}
+	return false;
+}
+
+static void op_tag_ladders(void)
+{
+	int n = 0, pieces = 0;
+	for (int i = 0; i < op.nopen; i++) {
+		op_run_t *r = &op.runs[i];
+		int c = 0;
+		memset(r->lad, 0, sizeof(r->lad));
+		for (int k = 1; k < r->n && c < 2; ) {
+			if (r->f[k].flags & OPF_GROUND) {
+				k++;
+				continue;
+			}
+			int e = k, on = -1, off = -1;       // a time off the ground
+			while (e < r->n && !(r->f[e].flags & OPF_GROUND))
+				e++;
+			// (a climb is more than a jump goes up: no trace for the rest)
+			if (r->f[min(e, r->n - 1)].o[2] - r->f[k - 1].o[2] > 56)
+				for (int j = k; j < e; j++)
+					if (op_at_ladder(&r->f[j])) {
+						if (on < 0)
+							on = j;
+						off = j;
+					}
+			if (on >= 0 && off - on >= 3 && r->f[off].o[2] - r->f[on].o[2] > 40 && e < r->n) {
+				r->lad[c][0] = on;
+				r->lad[c][1] = off;
+				r->lad[c][2] = e;
+				c++;
+				n++;
+			}
+			k = e;
+		}
+		pieces += c > 0;
+	}
+	gi.dprintf("op ladders: %d in %d of %d openings\n", n, pieces, op.nopen);
+}
+
 static void op_tag_climbs(void)
 {
 	int n = 0;
@@ -2587,6 +2651,7 @@ static void OP_LoadAll(void)
 	Q_snprintf(dir, sizeof(dir), "./%s/%s/nav", *game->string ? game->string : "action", botdir->string);
 	FL_Load(dir);
 	op_rate_all();
+	op_tag_ladders();
 	op_rate_roles();
 	FG_Load(dir);
 	LF_Build();
@@ -2847,8 +2912,9 @@ static void op_let_go(edict_t *self, int me, const char *why)
 		op_bot[me].bad_until = level.framenum + 3 * HZ;
 	}
 	pl_end(self, me, why);
+	BOTLIB_LadderEnd(self);
 	op_bot[me].run = -1;
-	op_bot[me].lost = op_bot[me].resync = 0;
+	op_bot[me].lost = op_bot[me].resync = op_bot[me].lad = 0;
 	// players' movement first: the next piece at once (the bot library's
 	// paths are only for where there is none)
 	op_bot[me].retry_at = level.framenum + (was_flow ? 1 : FL_RETRY * HZ / 10);
@@ -2924,6 +2990,8 @@ static void op_choose(edict_t *self, int me)
 		gi.dprintf("DIFF %d c%d %.2f dj %d fast %d skill %.1f wc %d/%d\n", (int)level.framenum, me, op.runs[pick].diff, op.runs[pick].dj, op.runs[pick].fast, self->bot.skill.overall, op.runs[pick].wc, op_wclass(self));
 	op_bot[me].t0 = t0;
 	op_bot[me].lost = op_bot[me].resync = 0;
+	op_bot[me].lad = op_bot[me].lad_done = 0;
+	BOTLIB_LadderEnd(self);
 }
 
 // may a body walk straight from here to there
@@ -4438,6 +4506,60 @@ static qboolean shy_try(edict_t *self, int me)
 	return ok;
 }
 
+// A ladder of the opening's: from the foot of it the climb is
+// botlib_moves.c's, and the piece's clock waits - then on from where the
+// player stepped off. True while on it. A man in sight does not take the
+// bot off it half way: it would hang there, or drop
+static qboolean op_ladder(edict_t *self, int me, const op_run_t *r, int *t)
+{
+	if (op_bot[me].run >= op.nopen || op_bot[me].run < 0)
+		return false;
+	if (op_bot[me].lad) {
+		const short *l = r->lad[op_bot[me].lad - 1];
+		if (BOTLIB_LadderOn(self)) {
+			if (level.framenum < op_bot[me].lad_until) {
+				op_bot[me].t0 = level.framenum - l[0] * HZ / 10;
+				*t = l[0];
+				return true;
+			}
+			BOTLIB_LadderEnd(self);
+			op_bot[me].lad = 0;
+			op_let_go(self, me, "ladder");
+			return false;
+		}
+		// up: the piece on from there
+		if (getenv("DN_OP"))    // OP temporary
+			gi.dprintf("OPLADUP %d c%d run %d at %.0f %.0f %.0f\n", (int)level.framenum, me, op_bot[me].run, self->s.origin[0], self->s.origin[1], self->s.origin[2]);
+		op_bot[me].lad_done = op_bot[me].lad;
+		op_bot[me].lad = 0;
+		op_bot[me].lost = 0;
+		op_bot[me].t0 = level.framenum - l[2] * HZ / 10;
+		*t = l[2];
+		return false;
+	}
+	if (op_bot[me].lad_done >= 2 || gi.cvar("bot_openladder", "1", 0)->value <= 0)
+		return false;
+	const short *l = r->lad[op_bot[me].lad_done];
+	if (!l[0] || *t < l[0] - 3 || self->client->leg_damage)
+		return false;
+	vec3_t a, b;
+	op_origin(&r->f[l[0]], a);
+	op_origin(&r->f[l[2]], b);
+	float dx = a[0] - self->s.origin[0], dy = a[1] - self->s.origin[1];
+	if (*t > l[2] || dx * dx + dy * dy > 72 * 72 || self->s.origin[2] > a[2] + 64 || self->s.origin[2] < a[2] - 120)
+		return false;
+	if (self->bot.see_enemies && self->groundentity && !op_play_on(self, me, r, *t))
+		return false;           // not up it yet, and a fight on: the let-go below
+	op_bot[me].lad = op_bot[me].lad_done + 1;
+	op_bot[me].lad_until = level.framenum + 5 * HZ;
+	op_bot[me].t0 = level.framenum - l[0] * HZ / 10;
+	*t = l[0];
+	BOTLIB_LadderBegin(self, a, b, r->f[l[1]].o[2], r->f[(l[0] + l[1]) / 2].yaw * 0.1f);
+	if (getenv("DN_OP"))    // OP temporary
+		gi.dprintf("OPLAD %d c%d run %d foot %.0f %.0f %.0f top %.0f %.0f %.0f\n", (int)level.framenum, me, op_bot[me].run, a[0], a[1], a[2], b[0], b[1], b[2]);
+	return true;
+}
+
 static qboolean op_active(edict_t *self, int me)
 {
 
@@ -4448,8 +4570,9 @@ static qboolean op_active(edict_t *self, int me)
 		OP_LoadAll();
 	}
 	if (self->health <= 0 || self->solid == SOLID_NOT) {
+		BOTLIB_LadderEnd(self);
 		op_bot[me].run = -1;
-		op_bot[me].slow = 0;
+		op_bot[me].slow = op_bot[me].lad = 0;
 		return false;
 	}
 	if (self->velocity[0] * self->velocity[0] + self->velocity[1] * self->velocity[1] < 50 * 50 && !self->bot.see_enemies)
@@ -4474,7 +4597,7 @@ static qboolean op_active(edict_t *self, int me)
 			return false;
 	}
 
-	if (!op_bot[me].push_from && op_push(self, me) && !self->bot.see_enemies && !(op_bot[me].plan_n && shy_of(self))) {
+	if (!op_bot[me].lad && !op_bot[me].push_from && op_push(self, me) && !self->bot.see_enemies && !(op_bot[me].plan_n && shy_of(self))) {
 		op_let_go(self, me, "push");    // holding or wandering: go now
 		op_bot[me].retry_at = 0;
 		return false;
@@ -4525,6 +4648,10 @@ static qboolean op_active(edict_t *self, int me)
 		r = &op.runs[op_bot[me].run];
 		t = 0;
 	}
+	if (op_ladder(self, me, r, &t))
+		return true;
+	if (op_bot[me].run < 0)
+		return false;
 	// an opening is played on through an enemy in sight ("bot_openkeep"):
 	// the players' openings have their reaction to him in them, and the
 	// bot library's aim fires over it - let go, the bots ran their fights
@@ -4550,7 +4677,9 @@ static qboolean op_active(edict_t *self, int me)
 	// The track's clock is set back to where the bot is on it (2 s at most
 	// a piece), on the ground, before the jump
 	if (r->climb_t >= 0 && t >= r->climb_t - 15 && t <= r->climb_t && off > 32 && self->groundentity &&
-		op_bot[me].resync < 20 && gi.cvar("bot_climbsync", "1", 0)->value > 0) {
+		op_bot[me].resync < 20 && gi.cvar("bot_climbsync", "1", 0)->value > 0 &&
+		(op_bot[me].resync < 4 || self->velocity[0] * self->velocity[0] + self->velocity[1] * self->velocity[1] > 50 * 50)) {
+		// (not for one that is stopped - by a ladder's pole, two seconds)
 		int best = t;
 		float bd = off;
 		for (int k = max(0, t - 15); k < t; k++) {
@@ -4987,6 +5116,8 @@ void BOTLIB_OpeningRun(edict_t *self, bot_input_t *bi, usercmd_t *ucmd)
 
 	op_origin(ft, pt);
 	op_origin(fk, pk);
+	if (op_bot[me].lad && BOTLIB_LadderRun(self, bi, ucmd))
+		return;
 	if (!op_bot[me].approach) {
 		vec3_t st, sk;
 		op_shift(self, me, t, st);

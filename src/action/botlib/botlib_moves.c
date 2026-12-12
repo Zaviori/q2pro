@@ -433,7 +433,9 @@ static void mv_end(int me)
 		const bot_move_t *m = &mv.moves[i];
 		edict_t *e = g_edicts + me;
 		if (e->health > 0) {
-			qboolean made = Distance(e->s.origin, nodes[m->to].origin) < 96 && fabsf(e->s.origin[2] - nodes[m->to].origin[2]) < 40;
+			// (a ladder: up or down it is made - the node after it can be a
+			// run further on, and three "failed" take it off the paths)
+			qboolean made = Distance(e->s.origin, nodes[m->to].origin) < (m->kind == BOT_MOVE_JUMP ? 96 : 200) && fabsf(e->s.origin[2] - nodes[m->to].origin[2]) < 40;
 			if (getenv("DN_POS"))    // MVEND temporary
 				gi.dprintf("MVEND %d c%d move %d kind %d z2 %.0f made %d dz %.0f phase %d tries %d at %.0f %.0f %.0f to %.0f %.0f %.0f b %.0f %.0f %.0f a %.0f %.0f %.0f age %d\n", (int)level.framenum, me, i, m->kind, m->z2, made,
 					nodes[m->to].origin[2] - nodes[m->from].origin[2], mv_bot[me].phase, mv_bot[me].tries,
@@ -467,6 +469,14 @@ qboolean BOTLIB_MoveActive(edict_t *ent)
 
 	if (me < 1 || me > MAX_CLIENTS || numnodes <= 0)
 		return false;
+	if (ent->health <= 0 || ent->solid == SOLID_NOT) {
+		// dead, or watching: no move, and none counted as failed (a dead
+		// bot drifting by a ladder failed it three times over, and three
+		// takes a ladder off the map's paths)
+		mv_bot[me].move = -1;
+		mv_bot[me].phase = MV_IDLE;
+		return false;
+	}
 	mv_load();
 	if (!mv.count)
 		return false;
@@ -1661,6 +1671,53 @@ static qboolean mv_find_facing(edict_t *ent, int me, const bot_move_t *m)
 	return false;
 }
 
+// forward into the ladder, in keys for the view the bot has this frame: it
+// turns 45 degrees a frame at most, and "forward" pressed before it had
+// come round pushed the bot off the ladder, or along it
+static void mv_press(edict_t *ent, float yaw, bot_input_t *bi, usercmd_t *ucmd)
+{
+	ucmd->forwardmove = SPEED_RUN;
+	ucmd->sidemove = 0;
+	if (gi.cvar("bot_ladderkeys", "1", 0)->value > 0) {
+		vec3_t in = { cosf(DEG2RAD(yaw)), sinf(DEG2RAD(yaw)), 0 };
+		mv_keys(bi->viewangles[YAW], in, ucmd);
+	}
+}
+
+// a body at (x, y) over the landing's height comes down on floor there
+static qboolean mv_floor_at(edict_t *ent, float x, float y, float z)
+{
+	vec3_t from = { x, y, z + 4 }, to = { x, y, z - 12 };
+	// (a foothold, not the edge of it just touched: a narrower body)
+	static const vec3_t mins = { -10, -10, -24 }, maxs = { 10, 10, 32 };
+	trace_t whole = gi.trace(from, ent->mins, ent->maxs, from, ent, MASK_PLAYERSOLID);
+	trace_t tr = gi.trace(from, (float *)mins, (float *)maxs, to, ent, MASK_PLAYERSOLID);
+	return !whole.startsolid && !tr.startsolid && tr.fraction < 1 && tr.plane.normal[2] >= 0.7f;
+}
+
+// where to come down off the top: where the players got off - or, with no
+// floor under that (the spot over the ladder itself, as they went on over
+// its edge), on over the edge the way the bot climbs, or toward the node
+// they went to. Steered at a spot in the air, the bots dropped back down
+static void mv_ladder_off(edict_t *ent, int me, const bot_move_t *m, vec3_t out)
+{
+	VectorCopy(m->b, out);
+	if (gi.cvar("bot_laddertop", "1", 0)->value <= 0 || mv_floor_at(ent, m->b[0], m->b[1], m->b[2]))
+		return;
+	float yaws[2] = { mv_bot[me].yaw, mv_bot[me].yaw };
+	if (m->to >= 0 && m->to < numnodes)
+		yaws[1] = mv_yaw_to(m->b, nodes[m->to].origin);
+	for (int k = 0; k < 2; k++)
+		for (float d = 12; d <= 36; d += 12) {
+			float x = m->b[0] + cosf(DEG2RAD(yaws[k])) * d, y = m->b[1] + sinf(DEG2RAD(yaws[k])) * d;
+			if (mv_floor_at(ent, x, y, m->b[2])) {
+				out[0] = x;
+				out[1] = y;
+				return;
+			}
+		}
+}
+
 static qboolean mv_ladder(edict_t *ent, int me, const bot_move_t *m, bot_input_t *bi, usercmd_t *ucmd)
 {
 	vec3_t wish, pole = { m->a[0], m->a[1], ent->s.origin[2] };
@@ -1674,10 +1731,12 @@ static qboolean mv_ladder(edict_t *ent, int me, const bot_move_t *m, bot_input_t
 	// up at the top: the feet over the landing's floor - no grabbing the
 	// ladder again from there, it only takes the bot back down it
 	qboolean at_top = up && mv_bot[me].found && ent->s.origin[2] >= m->b[2] - 8;
-	if (!on && dist < 40 && !at_top)
+	// (from any side of it: across a pole from where the players held on is
+	// 40 off that spot, and the bot pushed at the pole from there for good)
+	if (!on && dist < 56 && !at_top)
 		on = mv_find_facing(ent, me, m);
 
-	if (getenv("DN_POS") && up && dist < 64 && level.framenum % 3 == 0)    // LAD temporary
+	if (getenv("DN_POS") && up && dist < 64 && 1)    // LAD temporary
 		gi.dprintf("LAD %d c%d move %d at %.0f %.0f %.0f a %.0f %.0f %.0f dist %.0f on %d found %d reach %d gnd %d vel %.0f %.0f %.0f yaw %.0f view %.0f fwd %d up %d\n", (int)level.framenum, me, mv_bot[me].move,
 			ent->s.origin[0], ent->s.origin[1], ent->s.origin[2], m->a[0], m->a[1], m->a[2], dist, on, mv_bot[me].found, mv_bot[me].reach, ent->groundentity != NULL,
 			ent->velocity[0], ent->velocity[1], ent->velocity[2], mv_bot[me].yaw, bi->viewangles[YAW], ucmd->forwardmove, ucmd->upmove);
@@ -1700,18 +1759,37 @@ static qboolean mv_ladder(edict_t *ent, int me, const bot_move_t *m, bot_input_t
 			// floor (the feet clear its edge): off it and onto the landing,
 			// steering to come down on it - in the air a frame gives 30 u/s
 			// either way, on the ladder 25 u/s sideways at most
-			mv_flight(ent, m->b, wish);
-			float to_yaw = RAD2DEG(atan2f(m->b[1] - ent->s.origin[1], m->b[0] - ent->s.origin[0]));
+			vec3_t offat;
+			mv_ladder_off(ent, me, m, offat);
+			mv_flight(ent, offat, wish);
+			float to_yaw = mv_yaw_to(ent->s.origin, offat);
+			if (gi.cvar("bot_ladderoff", "1", 0)->value > 0) {
+				// the player movement holds a body to the ladder for as long
+				// as its view has one ahead: a landing part way up, off to
+				// the side, had the bots look along the ladder at it and
+				// hang there till the move timed out. The nearest way to
+				// look that lets go of it, and the keys for the view it has
+				for (int k = 0; k <= 12; k++) {
+					float d = (k + 1) / 2 * 15 * (k & 1 ? 1 : -1);
+					if (!mv_on_ladder(ent, to_yaw + d)) {
+						to_yaw += d;
+						break;
+					}
+				}
+				mv_view_ent(ent, bi, ucmd, to_yaw, 0);
+				mv_keys(bi->viewangles[YAW], wish, ucmd);
+				ucmd->upmove = 0;
+				return true;
+			}
 			mv_view_ent(ent, bi, ucmd, to_yaw, 0);
 			mv_keys(to_yaw, wish, ucmd);
 			ucmd->upmove = 0;
 			return true;
 		}
-		if (!on && mv_bot[me].reach && dist < 40) {
+		if (!on && mv_bot[me].reach && dist < 56) {
 			// jump to it, pushing in: caught in the air, the climb starts
 			mv_view_ent(ent, bi, ucmd, mv_bot[me].yaw, -30);
-			ucmd->forwardmove = SPEED_RUN;
-			ucmd->sidemove = 0;
+			mv_press(ent, mv_bot[me].yaw, bi, ucmd);
 			ucmd->upmove = ent->groundentity ? SPEED_RUN : 0;
 			if (ent->groundentity && ent->velocity[2] <= 0)
 				mv_bot[me].reach = false;   // looked for again next frame
@@ -1732,18 +1810,34 @@ static qboolean mv_ladder(edict_t *ent, int me, const bot_move_t *m, bot_input_t
 			}
 			return true;
 		}
+		// a body just over its head on the ladder: down a little and let
+		// him get off it. Pushed up into his feet neither of the two could
+		// move, and both hung there till their moves timed out
+		if (gi.cvar("bot_ladderwait", "1", 0)->value > 0) {
+			vec3_t over = { ent->s.origin[0], ent->s.origin[1], ent->s.origin[2] + 24 };
+			trace_t tr = gi.trace(ent->s.origin, ent->mins, ent->maxs, over, ent, MASK_PLAYERSOLID);
+			if (tr.fraction < 1 && tr.ent && tr.ent->client) {
+				mv_view_ent(ent, bi, ucmd, mv_bot[me].yaw, 30);
+				mv_press(ent, mv_bot[me].yaw, bi, ucmd);
+				if (ent->groundentity)
+					ucmd->forwardmove = ucmd->sidemove = 0;
+				ucmd->upmove = 0;
+				return true;
+			}
+		}
 		// on it: look up and push into it - the player movement climbs a
 		// ladder ahead with the view 15 up or more (holding jump instead
 		// would jump off the ground first)
 		mv_view_ent(ent, bi, ucmd, mv_bot[me].yaw, -30);
-		ucmd->forwardmove = SPEED_RUN;
-		ucmd->sidemove = 0;
+		mv_press(ent, mv_bot[me].yaw, bi, ucmd);
 		ucmd->upmove = 0;
 		return true;
 	}
 
 	// down: off the edge at the ladder, facing it, then down it
-	if (ent->groundentity && ent->s.origin[2] < m->a[2] + 24) {
+	// (the landing's height, not where they held on: the floor up there can
+	// be under that, and the climb down was over before it began)
+	if (ent->groundentity && ent->s.origin[2] < m->b[2] + 24) {
 		mv_end(me);             // at the bottom
 		return false;
 	}
@@ -1753,14 +1847,69 @@ static qboolean mv_ladder(edict_t *ent, int me, const bot_move_t *m, bot_input_t
 	if (on) {
 		// on it: look down and push into it to go down
 		mv_view_ent(ent, bi, ucmd, mv_bot[me].yaw, 30);
-		ucmd->forwardmove = SPEED_RUN;
-		ucmd->sidemove = 0;
+		mv_press(ent, mv_bot[me].yaw, bi, ucmd);
 		return true;
+	}
+	if (ent->groundentity && dist < 24) {
+		// on the ledge at the ladder, and none to hold on to from there:
+		// off it toward the landing
+		VectorSubtract(m->b, ent->s.origin, wish);
+		wish[2] = 0;
+		VectorNormalize(wish);
 	}
 	float yaw = RAD2DEG(atan2f(wish[1], wish[0]));
 	mv_view_ent(ent, bi, ucmd, yaw, 0);
-	mv_keys(yaw, wish, ucmd);
+	mv_keys(gi.cvar("bot_ladderkeys", "1", 0)->value > 0 ? bi->viewangles[YAW] : yaw, wish, ucmd);
 	return true;
+}
+
+/*
+ * A ladder in a round's opening played back (botlib_opening.c): the same
+ * climb, with the recorded player's place on it and off it in place of a
+ * nav move's. No move of the nav's: nothing counted, no link at stake.
+ */
+static struct {
+	qboolean    on;
+	bot_move_t  m;
+} mv_own[MAX_CLIENTS + 1];
+
+void BOTLIB_LadderBegin(edict_t *ent, const vec3_t a, const vec3_t b, float z2, float yaw)
+{
+	int me = ent - g_edicts;
+	memset(&mv_bot[me], 0, sizeof(mv_bot[me]));
+	mv_bot[me].move = -1;
+	mv_plan[me].on = false;
+	memset(&mv_own[me].m, 0, sizeof(mv_own[me].m));
+	mv_own[me].m.kind = BOT_MOVE_LADDER_UP;
+	mv_own[me].m.from = mv_own[me].m.to = INVALID;
+	VectorCopy(a, mv_own[me].m.a);
+	VectorCopy(b, mv_own[me].m.b);
+	mv_own[me].m.z2 = z2;
+	mv_own[me].m.yaw = yaw;
+	mv_own[me].on = true;
+}
+
+// false: up, and off it
+qboolean BOTLIB_LadderRun(edict_t *ent, bot_input_t *bi, usercmd_t *ucmd)
+{
+	int me = ent - g_edicts;
+	if (!mv_own[me].on)
+		return false;
+	if (mv_ladder(ent, me, &mv_own[me].m, bi, ucmd))
+		return true;
+	mv_own[me].on = false;
+	return false;
+}
+
+void BOTLIB_LadderEnd(edict_t *ent)
+{
+	mv_own[ent - g_edicts].on = false;
+}
+
+qboolean BOTLIB_LadderOn(edict_t *ent)
+{
+	int me = ent - g_edicts;
+	return me >= 1 && me <= MAX_CLIENTS && mv_own[me].on;
 }
 
 // may the view be anywhere: not on a ladder or stepping on to it (it is
@@ -1768,6 +1917,8 @@ static qboolean mv_ladder(edict_t *ent, int me, const bot_move_t *m, bot_input_t
 qboolean BOTLIB_MoveViewFree(edict_t *ent)
 {
 	int me = ent - g_edicts;
+	if (BOTLIB_LadderOn(ent))
+		return false;
 	if (me < 1 || me > MAX_CLIENTS || !mv.count || mv_bot[me].move < 0 || mv_bot[me].move >= mv.count)
 		return true;
 	const bot_move_t *m = &mv.moves[mv_bot[me].move];

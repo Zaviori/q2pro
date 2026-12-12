@@ -1268,7 +1268,7 @@ void BOTLIB_BotInputToUserCommand(edict_t* ent, bot_input_t* bi, usercmd_t* ucmd
 		ucmd->forwardmove = ucmd->sidemove = 0;
 	}
 
-	if (!special_move || BOTLIB_MoveViewFree(ent))      // (a ladder is climbed by the view on it)
+	if (BOTLIB_MoveViewFree(ent) || (!special_move && !BOTLIB_LadderOn(ent)))      // (a ladder is climbed by the view on it)
 		BOTLIB_ViewGuard(ent, bi, ucmd);
 
 	// the view as a hand on a mouse turns it: the bot library snaps it
@@ -1287,7 +1287,7 @@ void BOTLIB_BotInputToUserCommand(edict_t* ent, bot_input_t* bi, usercmd_t* ucmd
 			sent_yaw[me] = bi->viewangles[YAW];
 			sent_at[me] = level.framenum + 1;
 		}
-		if (me >= 1 && me <= MAX_CLIENTS && gi.cvar("bot_turnlimit", "1", 0)->value > 0 && !special_move) {
+		if (me >= 1 && me <= MAX_CLIENTS && gi.cvar("bot_turnlimit", "1", 0)->value > 0 && !special_move && !BOTLIB_LadderOn(ent)) {
 			// (a jump or ladder of the players' turns its own view, rate-limited: eased
 			// again it missed its run-up - single jumps made 36%, not 56%)
 			if (sent_at[me] == level.framenum) {      // turned last frame: from there
@@ -1969,7 +1969,7 @@ end_think:
 		if (team_round_going)
 			PROF(14, BOTLIB_PlaceTick(self));
 			BOTLIB_ViewProbe(self);   // VIEW temporary
-		if (getenv("DN_POS") && self->health > 0 && self->solid != SOLID_NOT && team_round_going)    // POS temporary
+		if (getenv("DN_POS") && self->health > 0 && self->solid != SOLID_NOT)    // POS temporary
 			gi.dprintf("POS %d c%d %.0f %.0f %.0f %.0f %d %d %d %d %d %d %.0f %.1f %.1f %d %d\n", (int)level.framenum, (int)(self - g_edicts), self->s.origin[0], self->s.origin[1], self->s.origin[2],
 				sqrtf(self->velocity[0] * self->velocity[0] + self->velocity[1] * self->velocity[1]), BOTLIB_OpeningActive(self), self->bot.see_enemies, BOTLIB_FightActive(self),
 				(ucmd.buttons & BUTTON_ATTACK) != 0, self->bot.enemy_in_xhair, self->client->weaponstate, self->bot.enemy_dist,

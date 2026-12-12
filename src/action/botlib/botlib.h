@@ -436,6 +436,10 @@ typedef struct {
 	float   kick_frac;      // ...the share of them that pressed again in the air (0: no kick point)
 } bot_move_t;
 qboolean BOTLIB_MovePlanStep(edict_t *ent, usercmd_t *ucmd);
+void BOTLIB_LadderBegin(edict_t *ent, const vec3_t a, const vec3_t b, float z2, float yaw);
+qboolean BOTLIB_LadderRun(edict_t *ent, bot_input_t *bi, usercmd_t *ucmd);
+void BOTLIB_LadderEnd(edict_t *ent);
+qboolean BOTLIB_LadderOn(edict_t *ent);
 void BOTLIB_MovesClear(void);
 void BOTLIB_MovesAdd(const bot_move_t *m);
 void BOTLIB_MovesSave(void);
