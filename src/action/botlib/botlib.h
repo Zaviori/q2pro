@@ -434,6 +434,11 @@ typedef struct {
 	float   z2;             // ladder: the highest they held on
 	vec3_t  kick;           // jump: where the players' second press found ground, on average
 	float   kick_frac;      // ...the share of them that pressed again in the air (0: no kick point)
+	vec3_t  run;            // jump: where most players were 0.6 s before the takeoff (run_n > 0)
+	int     run_n;          // ...how many of them
+	float   run_speed;      // ...and their takeoff speed, the median
+	vec3_t  curve[5];       // ...and one of them's way in: 1.0, 0.8, 0.6, 0.4 and 0.2 s before it
+	int     curve_n;        // 5, or 0
 } bot_move_t;
 qboolean BOTLIB_MovePlanStep(edict_t *ent, usercmd_t *ucmd);
 void BOTLIB_LadderBegin(edict_t *ent, const vec3_t a, const vec3_t b, float z2, float yaw);

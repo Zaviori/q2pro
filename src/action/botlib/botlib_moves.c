@@ -69,6 +69,7 @@ static struct {
 	qboolean    final;          // ...the one that lands on the takeoff: jump again as it lands
 	int         stall;          // frames a backing-up has stood still
 	qboolean    here_tried;     // a plan from where it stood was searched for (bot_planhere)
+	int         cidx;           // the point of the players' curve in it runs at next (-1: not on it yet, 5: past it)
 	qboolean    kicked;         // its second jump made (its upward speed rose in the air)
 	qboolean    was_air;
 	float       last_vz;
@@ -87,6 +88,38 @@ static struct {
 	qboolean    on, tried;
 	qboolean    stage1;     // the plan only puts it up on the box: the jump planned from there
 } mv_plan[MAX_CLIENTS + 1];
+
+/*
+ * The line a jump is run at along ("bot_runup", 1): the players' own, from
+ * where most of them were 0.6 s before the takeoff - a median 37 degrees
+ * off the line from the takeoff to the landing (over 30 for 59% of the
+ * jumps, over 60 for 29%), which is where the run-up was backed up to
+ * and planned from - or that line, for a jump with no run-up of theirs.
+ */
+static float mv_dist_xy(const vec3_t a, const vec3_t b);
+static void mv_line(const bot_move_t *m, vec3_t d)
+{
+	d[0] = m->b[0] - m->a[0];
+	d[1] = m->b[1] - m->a[1];
+	d[2] = 0;
+	float mode = gi.cvar("bot_runup", "0", 0)->value;
+	// (3: his curve in, but the takeoff's line the landing's as it was - with
+	// the takeoff along the curve's last piece the jumps that have a curve
+	// were made 53% single and 68% double against 84 and 84)
+	if (m->run_n > 0 && mode > 0 && mode < 3) {
+		d[0] = m->a[0] - m->run[0];
+		d[1] = m->a[1] - m->run[1];
+		// 2: his curve in, and the takeoff along its last piece
+		if (mode >= 2 && m->curve_n == 5) {
+			int k = mv_dist_xy(m->curve[4], m->a) >= 24 ? 4 : 3;
+			if (mv_dist_xy(m->curve[k], m->a) >= 24) {
+				d[0] = m->a[0] - m->curve[k][0];
+				d[1] = m->a[1] - m->curve[k][1];
+			}
+		}
+	}
+	VectorNormalize(d);
+}
 
 // a jump the bot runs at faster than it can run: hopped to, as players do
 static qboolean mv_hops(edict_t *ent, const bot_move_t *m)
@@ -202,9 +235,15 @@ void BOTLIB_MovesSave(void)
 	fprintf(f, "nodes %d\n", numnodes);
 	for (int i = 0; i < mv.count; i++) {
 		const bot_move_t *m = &mv.moves[i];
-		fprintf(f, "%d %d %d %d  %.1f %.1f %.1f  %.1f %.1f %.1f  %.0f %.1f %.1f  %.1f %.1f %.1f %.2f\n", m->kind, m->from, m->to, m->count,
+		fprintf(f, "%d %d %d %d  %.1f %.1f %.1f  %.1f %.1f %.1f  %.0f %.1f %.1f  %.1f %.1f %.1f %.2f", m->kind, m->from, m->to, m->count,
 			m->a[0], m->a[1], m->a[2], m->b[0], m->b[1], m->b[2], m->speed, m->yaw, m->z2,
 			m->kick[0], m->kick[1], m->kick[2], m->kick_frac);
+		// the players' run-up (tools/botmatch/an/runup.py adds them)
+		if (m->run_n > 0)
+			fprintf(f, "  %.1f %.1f %.1f %d %.0f", m->run[0], m->run[1], m->run[2], m->run_n, m->run_speed);
+		for (int k = 0; m->run_n > 0 && k < m->curve_n; k++)
+			fprintf(f, "%s%.1f %.1f %.1f", k ? " " : "  ", m->curve[k][0], m->curve[k][1], m->curve[k][2]);
+		fprintf(f, "\n");
 	}
 	fclose(f);
 	gi.cprintf(NULL, PRINT_HIGH, "moves: %d written to %s\n", mv.count, path);
@@ -310,10 +349,16 @@ static void mv_load(void)
 			if (sscanf(line, "nodes %d", &file_nodes) == 1)
 				continue;
 			memset(&m, 0, sizeof(m));
-			if (sscanf(line, "%d %d %d %d %f %f %f %f %f %f %f %f %f %f %f %f %f", &m.kind, &m.from, &m.to, &m.count,
+			int got = sscanf(line, "%d %d %d %d %f %f %f %f %f %f %f %f %f %f %f %f %f %f %f %f %d %f %f %f %f %f %f %f %f %f %f %f %f %f %f %f %f", &m.kind, &m.from, &m.to, &m.count,
 				&m.a[0], &m.a[1], &m.a[2], &m.b[0], &m.b[1], &m.b[2], &m.speed, &m.yaw, &m.z2,
-				&m.kick[0], &m.kick[1], &m.kick[2], &m.kick_frac) < 13)
+				&m.kick[0], &m.kick[1], &m.kick[2], &m.kick_frac, &m.run[0], &m.run[1], &m.run[2], &m.run_n, &m.run_speed,
+				&m.curve[0][0], &m.curve[0][1], &m.curve[0][2], &m.curve[1][0], &m.curve[1][1], &m.curve[1][2], &m.curve[2][0], &m.curve[2][1], &m.curve[2][2],
+				&m.curve[3][0], &m.curve[3][1], &m.curve[3][2], &m.curve[4][0], &m.curve[4][1], &m.curve[4][2]);
+			if (got < 13)
 				continue;
+			if (got < 22)
+				m.run_n = 0;
+			m.curve_n = got >= 37 ? 5 : 0;
 			if (m.from < 0 || m.to < 0 || m.from >= numnodes || m.to >= numnodes)
 				continue;
 			if (mv.count == mv.cap) {
@@ -727,6 +772,7 @@ qboolean BOTLIB_MoveActive(edict_t *ent)
 	mv_plan[me].on = mv_plan[me].tried = mv_plan[me].stage1 = false;
 	mv_bot[me].kicked = mv_bot[me].was_air = false;
 	mv_bot[me].here_tried = false;
+	mv_bot[me].cidx = -1;
 
 	mv_bot[me].found = false;
 	mv_bot[me].reach = false;
@@ -1582,8 +1628,8 @@ static void mv_jump_view(edict_t *ent, const bot_move_t *m, bot_input_t *bi, use
 
 static qboolean mv_jump(edict_t *ent, int me, const bot_move_t *m, bot_input_t *bi, usercmd_t *ucmd)
 {
-	vec3_t d = { m->b[0] - m->a[0], m->b[1] - m->a[1], 0 }, rel, wish;
-	VectorNormalize(d);
+	vec3_t d, rel, wish;
+	mv_line(m, d);
 	VectorSubtract(ent->s.origin, m->a, rel);
 	float along = rel[0] * d[0] + rel[1] * d[1];
 	float lat = fabsf(rel[0] * d[1] - rel[1] * d[0]);
@@ -1825,6 +1871,61 @@ static qboolean mv_jump(edict_t *ent, int me, const bot_move_t *m, bot_input_t *
 	}
 	vec3_t target;
 	float back = hops ? MV_HOP_BACK : MV_BACKUP;
+	/*
+	 * The players' curve in ("bot_runup" 2), in place of the straight
+	 * run-up backed up to behind the takeoff: from the point of it the bot
+	 * is at already, or its start (no further than "bot_runup_far", 220,
+	 * from the takeoff), point by point to the last, and from there the
+	 * run through the takeoff as before - the plan, the jump.
+	 */
+	qboolean curved = !hops && m->curve_n == 5 && m->run_n > 0 && gi.cvar("bot_runup", "0", 0)->value >= 2 && BOTLIB_RealKeys(ent);
+	if (curved) {
+		int s0 = 0;
+		while (s0 < 4 && mv_dist_xy(m->curve[s0], m->a) > gi.cvar("bot_runup_far", "220", 0)->value)
+			s0++;
+		if (mv_bot[me].cidx < 0) {
+			// at it already: on from there
+			int near = -1;
+			float nd = 56;
+			for (int k = s0; k < 5; k++) {
+				float dk = mv_dist_xy(ent->s.origin, m->curve[k]);
+				if (dk < nd && along < -24) {
+					nd = dk;
+					near = k;
+				}
+			}
+			mv_bot[me].cidx = near >= 0 ? near + 1 : s0;
+			mv_bot[me].phase = near >= 0 ? MV_APPROACH : MV_BACKUP_RUN;
+			if (getenv("DN_POS"))   // CURVE temporary
+				gi.dprintf("CURVE %d c%d move %d join %d of %d dist %.0f\n", (int)level.framenum, me, (int)(m - mv.moves), near, s0, mv_dist_xy(ent->s.origin, m->a));
+		}
+		if (mv_bot[me].phase == MV_BACKUP_RUN) {
+			// to its start (stood still on the way, a wall: from here)
+			float sp = sqrtf(ent->velocity[0] * ent->velocity[0] + ent->velocity[1] * ent->velocity[1]);
+			mv_bot[me].stall = sp < 40 ? mv_bot[me].stall + 1 : 0;
+			if (mv_dist_xy(ent->s.origin, m->curve[s0]) < 28 || mv_bot[me].stall > 5) {
+				mv_bot[me].phase = MV_APPROACH;
+				mv_bot[me].stall = 0;
+				mv_bot[me].cidx = s0 + 1;
+			} else {
+				VectorCopy(m->curve[s0], target);
+				goto steer;
+			}
+		}
+		// along it: a point is passed within 36, or once it is behind
+		while (mv_bot[me].phase == MV_APPROACH && mv_bot[me].cidx < 5) {
+			const float *c = m->curve[mv_bot[me].cidx], *n = mv_bot[me].cidx < 4 ? m->curve[mv_bot[me].cidx + 1] : m->a;
+			float ahead = (c[0] - ent->s.origin[0]) * (n[0] - c[0]) + (c[1] - ent->s.origin[1]) * (n[1] - c[1]);
+			if (mv_dist_xy(ent->s.origin, c) < 36 || ahead < 0)
+				mv_bot[me].cidx++;
+			else
+				break;
+		}
+		if (mv_bot[me].phase == MV_APPROACH && mv_bot[me].cidx < 5 && along < -24) {
+			VectorCopy(m->curve[mv_bot[me].cidx], target);
+			goto steer;
+		}
+	}
 	if (mv_bot[me].phase == MV_BACKUP_RUN) {
 		VectorMA(m->a, -back, d, target);
 		// stood still backing up (a wall behind): the run from here
@@ -1878,11 +1979,19 @@ static qboolean mv_jump(edict_t *ent, int me, const bot_move_t *m, bot_input_t *
 		mv_bot[me].phase = MV_BACKUP_RUN;
 		mv_plan[me].tried = false;
 		VectorMA(m->a, -back, d, target);
+		if (curved) {
+			int s0 = 0;
+			while (s0 < 4 && mv_dist_xy(m->curve[s0], m->a) > gi.cvar("bot_runup_far", "220", 0)->value)
+				s0++;
+			VectorCopy(m->curve[s0], target);
+			mv_bot[me].cidx = s0;
+		}
 	} else if (lat > MV_TAKEOFF_LAT && along > -back) {
 		VectorMA(m->a, -back, d, target);      // line up behind it
 	} else {
 		VectorMA(m->a, 24, d, target);              // run through the takeoff
 	}
+steer:
 	VectorSubtract(target, ent->s.origin, wish);
 	wish[2] = 0;
 	if (VectorNormalize(wish) < 1)

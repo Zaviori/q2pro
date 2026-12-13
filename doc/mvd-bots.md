@@ -639,7 +639,31 @@ Not deployed. What the jumps want is not the detour gone but the bot
 coming to them at a run, which is the path's doing, or a plan from the
 stand at the takeoff itself.
 
-Temporary lines added: HERECAND, PLANHERE, FLNONE, LEDGEPIECE, HOPLAND, OPSYNC, AHEAD, the
+**The players' run-ups into the jumps** (`bot_runup`, off; `tools/
+botmatch/an/runup.py <moves> <players dump> <out>` adds them to a .moves
+file as trailing fields - the route generator does not write them yet).
+40110 run-ups into 1498 of the 2005 jumps: 0.6 s before the takeoff the
+players are a median 37 degrees off the line from takeoff to landing
+(over 30 for 59% of the jumps, over 60 for 29%), a median 39 apart among
+themselves, take off at a median 316 u/s (the file's speed for the bots
+200), and 64% of the run-ups change height (hopped in). A jump gets the
+commonest cluster's point (903 jumps; the cluster a median 48% of its
+run-ups) and one member's track, 1.0 to 0.2 s before (818).
+- 1, the run-up backed up to and run along the line from that point: 6
+  games, double jumps made 61% against 66, single 67 against 83, plans
+  found 57% against 65.
+- 2, the curve followed point by point (joined where the bot is, or at
+  its start within 220) and the takeoff along its last piece: 5 games
+  to 4. Failed run-ups 109 a game against 198, the moves at 222 u/s
+  against 207 and 15.6% stood against 20.4 - and of the jumps that have
+  a curve, single made 53% against 84, double 68 against 84.
+- 3, the curve in but the takeoff's line the landing's as before: single
+  65% against 85, double 72 against 78; the moves 224 u/s against 211.
+The jumps the players have a common run-up into are the ones the bots
+make already (84%); the ones they fail (58-68% of the doubles) have
+none. So the run-up's line is not what fails a jump: off.
+
+Temporary lines added: CURVE, HERECAND, PLANHERE, FLNONE, LEDGEPIECE, HOPLAND, OPSYNC, AHEAD, the
 OPF line's `dz along lat pspeed`, the POS line's three last fields
 (why no piece, the bot library's state, the goal's kind).
 
