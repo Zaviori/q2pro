@@ -3813,6 +3813,18 @@ static int ledge_piece(edict_t *self, const vec3_t land)
 					vec3_t a0;
 					op_origin(&r->f[0], a0);
 					float d = Distance(a0, self->s.origin) + 64 * random();
+					if (gi.cvar("bot_climbcare", "1", 0)->value > 0) {
+						// his run-up is the bot's to make: none he began faster
+						// than the bot can be there (it came to his takeoff at
+						// 167 u/s to his 357), and rather a long one
+						float ps = sqrtf((r->f[1].o[0] - r->f[0].o[0]) * (r->f[1].o[0] - r->f[0].o[0]) + (r->f[1].o[1] - r->f[0].o[1]) * (r->f[1].o[1] - r->f[0].o[1])) * 10;
+						float bs = sqrtf(self->velocity[0] * self->velocity[0] + self->velocity[1] * self->velocity[1]);
+						if (ps > bs + 150 || (ps > 100 && bs > 100 &&
+							(r->f[1].o[0] - r->f[0].o[0]) * self->velocity[0] + (r->f[1].o[1] - r->f[0].o[1]) * self->velocity[1] < 0))
+							continue;
+						if (r->climb_t < 6)
+							d += 96;
+					}
 					if (d >= bd)
 						continue;
 					if ((ax > FL_START_XY / 2 || ay > FL_START_XY / 2) && !fl_walkable(self, a0))
@@ -5063,7 +5075,31 @@ static qboolean op_active(edict_t *self, int me)
 	 * Late on his route is still on his route.
 	 */
 	qboolean behind = off > 48 && op_bot[me].resync < 30 && gi.cvar("bot_opsync", "1", 0)->value > 0;
-	if (behind || (r->climb_t >= 0 && t >= r->climb_t - 15 && t <= r->climb_t && off > 32 && self->groundentity &&
+	// (not about his climb, "bot_climbcare" 1: there the clock was set back
+	// onto his frames in the air again and again - the bot hung at the
+	// ledge's face at 20 u/s, "following" a jump it had already missed.
+	// Before the climb the rule below, on the ground; after it none)
+	float carev = gi.cvar("bot_climbcare", "1", 0)->value;
+	qboolean care = carev > 0;
+	if (care && r->climb_t >= 0 && t >= r->climb_t - 15 && t <= r->climb_t + 25)
+		behind = false;
+	// 3: his run-up, then the jump planned - the climb handed to the nav
+	// graph before his takeoff, not after his jump has failed
+	if (carev >= 3 && r->climb_t >= 0 && t >= r->climb_t - 4 && t <= r->climb_t && self->groundentity) {
+		int j = r->climb_t + 1;
+		while (j < r->n && !(r->f[j].flags & OPF_GROUND))
+			j++;
+		vec3_t land;
+		if (j < r->n && (op_origin(&r->f[j], land), tv_nearest_node(land, 96) != INVALID)) {
+			op_let_go(self, me, "handoff");
+			op_climb_handoff(self, me, r, t);
+			return false;
+		}
+	}
+	// 2: at his takeoff where he took off - a body behind him is a jump
+	// that meets the ledge's edge at another point of its rise
+	float sync_off = carev >= 2 && carev < 3 && r->climb_t >= 0 && t >= r->climb_t - 6 ? 10 : 32;
+	if (behind || (r->climb_t >= 0 && t >= r->climb_t - 15 && t <= r->climb_t && off > sync_off && self->groundentity &&
 		op_bot[me].resync < 20 && gi.cvar("bot_climbsync", "1", 0)->value > 0 &&
 		(op_bot[me].resync < 4 || self->velocity[0] * self->velocity[0] + self->velocity[1] * self->velocity[1] > 50 * 50))) {
 		// (not for one that is stopped - by a ladder's pole, two seconds)
@@ -5652,7 +5688,10 @@ void BOTLIB_OpeningRun(edict_t *self, bot_input_t *bi, usercmd_t *ucmd)
 		else if (!(ft->flags & OPF_GROUND) && pk[2] > pt[2] + 4 && pk[2] - self->s.origin[2] > 4)
 			ucmd->upmove = SPEED_RUN;   // he was up in a hop already: catch it
 		else if (!(ft->flags & OPF_GROUND) && !(fk->flags & OPF_GROUND) && v[0] * v[0] + v[1] * v[1] > 320 * 320 &&
-			gi.cvar("bot_hopland", "1", 0)->value > 0) {
+			gi.cvar("bot_hopland", "1", 0)->value > 0 &&
+			!(r->climb_t >= 0 && t >= r->climb_t - 12 && t <= r->climb_t && gi.cvar("bot_climbcare", "1", 0)->value > 0)) {
+			// (not in the second before his climb: a hop of its own there had
+			// the bot in the air at his takeoff, 30% of the climbs it failed)
 			/*
 			 * Down at a hop chain's speed with him still in the air: up
 			 * again at once, as a player who holds his jump ("bot_hopland").

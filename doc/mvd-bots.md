@@ -516,6 +516,21 @@ bandaging 2.6%, a shot from nowhere or a dodge 2.7%.
   on the walk to their start, 4 at their end - the path and the plan
   then take the climb as before.
 
+**The climb's jump, replayed: not fixed** (13 Dec, late). `bot_climbcare`
+1 keeps `bot_opsync` and `bot_hopland` away from a climb (the clock set
+back onto his frames in the air had the bot hang at the ledge's face;
+a hop of its own had it in the air at his takeoff) and takes no ledge
+piece he began 150 u/s faster than the bot: climbs lost after the
+takeoff 23 of 118 against 22 of 95, nothing gained, left on as harmless.
+What is left: the bot on the ground on his line jumps a median 16 units
+behind him at 310 u/s to his 351, is 11-40 under him three frames on and
+meets the face of the ledge (the popular one is a double jump, off its
+edge). Two more ways, 3 x 480 s each, a bot at the ledge's height within
+8 s of choosing the climb: 1 (as is) 104 of 209; 2 (the clock held to
+take off from his spot) 101 of 225, match 34% to 37; 3 (his run-up, the
+jump handed to the planner before his takeoff) 80 of 200, match 34%.
+Neither is better; both stay in the code, off. Not deployed.
+
 Temporary lines added: FLNONE, LEDGEPIECE, HOPLAND, OPSYNC, AHEAD, the
 OPF line's `dz along lat pspeed`, the POS line's three last fields
 (why no piece, the bot library's state, the goal's kind).
@@ -523,8 +538,10 @@ OPF line's `dz along lat pspeed`, the POS line's three last fields
 ## Where it stands, 13 Dec 2026 (start here)
 
 - f63944ea (snipers, look, jump view) is on the AWS server since 13 Dec
-  14:58 UTC, not pushed. The evening's section above is committed
-  locally only; it needs the new `gangsta.openings` on the server too.
+  14:58 UTC and 3ec4d8db with the new `gangsta.openings` since the
+  evening (backups `gamearm64.so.bak-openings-20261213`,
+  `gangsta.openings.bak-20261213`; 14 slow frames in 150 s, none over
+  50 ms). `bot_climbcare` after it is local only.
 - The AWS server runs `1066dc8a` since 12 Dec 22:12 UTC; pushed to
   `origin/experimental-mvd-bots` at the same commit. Backup of the library
   before it: `gamearm64.so.bak-ladder-20261212`, beside the live one.
