@@ -681,7 +681,32 @@ not what fails them. But 53% of the never-made have fewer than 3 real
 jumps like them in the demos, against 7%: pairs of an average takeoff
 and an average landing nobody jumped between.
 
-Temporary lines added: CURVE, HERECAND, PLANHERE, FLNONE, LEDGEPIECE, HOPLAND, OPSYNC, AHEAD, the
+**The jumps' record kept** (`bot_movestats` 1, `mv_stats_load/save`:
+bots/nav/<map>.movestats, from to made failed, written when a jump is
+unlinked and every 20 ended, read with the moves; a record over 40 is
+halved on reading). Seeded from the 14 baseline games (1040 jumps, 50
+off the paths at the load), 5 games to 4: double jumps made 77% against
+70, single 83 against 79, the time in failed doubles 4.6% of the bots'
+time against 6.7. The server's starts empty and fills itself (the
+directory must be the server's to write).
+
+**The box climbs by the players' floor takeoff** (`bot_boxleg` 1;
+`an/pretake.py <moves> <players dump> <out>` writes fields 38-42).
+Where the bot is 24+ under a jump's takeoff the plan was two jumps as
+one from wherever it stood: 44% of 582 such searches found one, the
+first leg reached in 77% of the rest - it is the second that fails, the
+landing a median 98 over the box and no rise left. The players come to
+137 of the jumps' takeoffs in mid-rise: off the floor a median 75 away
+and 42 under it at 305 u/s, 0.3 s before - floor, box, ledge in one
+motion. The bot goes behind that floor takeoff on their line (110
+back), runs at it and plans there (`mv_plan_make` box 4: the first
+takeoff within 40 of theirs). 5 games to 4: 49 such plans, 34 found
+(69%), 28 of 32 flown made; the jumps that have one made 65% against
+61 (66 and 80 of them - a dozen a game). Most of the under-the-takeoff
+searches are not these: a bot a floor down from a takeoff the players
+walked to.
+
+Temporary lines added: BOXLEG, CURVE, HERECAND, PLANHERE, FLNONE, LEDGEPIECE, HOPLAND, OPSYNC, AHEAD, the
 OPF line's `dz along lat pspeed`, the POS line's three last fields
 (why no piece, the bot library's state, the goal's kind).
 

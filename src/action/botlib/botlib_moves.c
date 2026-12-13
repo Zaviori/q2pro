@@ -69,6 +69,7 @@ static struct {
 	qboolean    final;          // ...the one that lands on the takeoff: jump again as it lands
 	int         stall;          // frames a backing-up has stood still
 	qboolean    here_tried;     // a plan from where it stood was searched for (bot_planhere)
+	int         boxleg;         // a box climb by the players' floor takeoff: 0 to behind it, 1 running at it, 2 done with
 	int         cidx;           // the point of the players' curve in it runs at next (-1: not on it yet, 5: past it)
 	qboolean    kicked;         // its second jump made (its upward speed rose in the air)
 	qboolean    was_air;
@@ -243,6 +244,7 @@ void BOTLIB_MovesSave(void)
 			fprintf(f, "  %.1f %.1f %.1f %d %.0f", m->run[0], m->run[1], m->run[2], m->run_n, m->run_speed);
 		for (int k = 0; m->run_n > 0 && k < m->curve_n; k++)
 			fprintf(f, "%s%.1f %.1f %.1f", k ? " " : "  ", m->curve[k][0], m->curve[k][1], m->curve[k][2]);
+		// (the floor takeoff, an/pretake.py, is the 38th field on: not written back here)
 		fprintf(f, "\n");
 	}
 	fclose(f);
@@ -320,6 +322,7 @@ float BOTLIB_MoveCostScale(edict_t *ent, int from, int to)
 	return 1 - k * mv.diff[i];
 }
 
+static void mv_stats_load(void);
 static void mv_load(void)
 {
 	char path[MAX_OSPATH], line[512];
@@ -349,16 +352,19 @@ static void mv_load(void)
 			if (sscanf(line, "nodes %d", &file_nodes) == 1)
 				continue;
 			memset(&m, 0, sizeof(m));
-			int got = sscanf(line, "%d %d %d %d %f %f %f %f %f %f %f %f %f %f %f %f %f %f %f %f %d %f %f %f %f %f %f %f %f %f %f %f %f %f %f %f %f", &m.kind, &m.from, &m.to, &m.count,
+			int got = sscanf(line, "%d %d %d %d %f %f %f %f %f %f %f %f %f %f %f %f %f %f %f %f %d %f %f %f %f %f %f %f %f %f %f %f %f %f %f %f %f %f %f %f %d %f", &m.kind, &m.from, &m.to, &m.count,
 				&m.a[0], &m.a[1], &m.a[2], &m.b[0], &m.b[1], &m.b[2], &m.speed, &m.yaw, &m.z2,
 				&m.kick[0], &m.kick[1], &m.kick[2], &m.kick_frac, &m.run[0], &m.run[1], &m.run[2], &m.run_n, &m.run_speed,
 				&m.curve[0][0], &m.curve[0][1], &m.curve[0][2], &m.curve[1][0], &m.curve[1][1], &m.curve[1][2], &m.curve[2][0], &m.curve[2][1], &m.curve[2][2],
-				&m.curve[3][0], &m.curve[3][1], &m.curve[3][2], &m.curve[4][0], &m.curve[4][1], &m.curve[4][2]);
+				&m.curve[3][0], &m.curve[3][1], &m.curve[3][2], &m.curve[4][0], &m.curve[4][1], &m.curve[4][2],
+				&m.pre[0], &m.pre[1], &m.pre[2], &m.pre_n, &m.pre_speed);
 			if (got < 13)
 				continue;
 			if (got < 22)
 				m.run_n = 0;
-			m.curve_n = got >= 37 ? 5 : 0;
+			m.curve_n = got >= 37 && m.run_n > 0 && (m.curve[4][0] || m.curve[4][1]) ? 5 : 0;
+			if (got < 42)
+				m.pre_n = 0;
 			if (m.from < 0 || m.to < 0 || m.from >= numnodes || m.to >= numnodes)
 				continue;
 			if (mv.count == mv.cap) {
@@ -376,7 +382,8 @@ static void mv_load(void)
 	mv_index();
 	if (mv.count)
 		gi.dprintf("%s: %d jumps and ladders for %s\n", __func__, mv.count, level.mapname);
-		mv_rate();
+	mv_rate();
+	mv_stats_load();
 }
 
 // the move keys for a horizontal direction, against the view's yaw
@@ -463,6 +470,83 @@ static void mv_unlink(int from, int to)
 	}
 }
 
+/*
+ * The jumps' record kept over map loads ("bot_movestats", 1), in
+ * bots/nav/<map>.movestats: from, to, made, failed. A jump failed three
+ * times and over twice as often as made is off the map's paths - but
+ * that was forgotten with every load, and each game failed the same
+ * ones again: 79 of 429 double jumps tried in 14 games were never made,
+ * 243 of the 480 failed tries. Read with the moves, written when a jump
+ * is unlinked and every 20 jumps ended.
+ */
+static int mv_stats_dirty;
+
+static void mv_stats_path(char *out, size_t size)
+{
+	cvar_t *game = gi.cvar("game", "action", 0), *botdir = gi.cvar("botdir", "bots", 0);
+	Q_snprintf(out, size, "./%s/%s/nav/%s.movestats", game->string[0] ? game->string : "action", botdir->string, level.mapname);
+}
+
+static void mv_stats_save(void)
+{
+	char path[MAX_OSPATH];
+	FILE *f;
+
+	mv_stats_dirty = 0;
+	if (gi.cvar("bot_movestats", "1", 0)->value <= 0 || !mv.count)
+		return;
+	mv_stats_path(path, sizeof(path));
+	if (!(f = fopen(path, "w")))
+		return;
+	fprintf(f, "// %s: the bots' record on the players' jumps - from to made failed\nnodes %d\n", level.mapname, numnodes);
+	for (int i = 0; i < mv.count; i++)
+		if (mv.made[i] + mv.failed[i] > 0)
+			fprintf(f, "%d %d %d %d\n", mv.moves[i].from, mv.moves[i].to, mv.made[i], mv.failed[i]);
+	fclose(f);
+}
+
+static void mv_unlink(int from, int to);
+static int mv_find(int from, int to);
+
+static void mv_stats_load(void)
+{
+	char path[MAX_OSPATH], line[128];
+	FILE *f;
+	int file_nodes = -1, dead = 0, n = 0;
+
+	if (gi.cvar("bot_movestats", "1", 0)->value <= 0 || !mv.count)
+		return;
+	mv_stats_path(path, sizeof(path));
+	if (!(f = fopen(path, "r")))
+		return;
+	while (fgets(line, sizeof(line), f)) {
+		int from, to, made, failed;
+		if (sscanf(line, "nodes %d", &file_nodes) == 1)
+			continue;
+		if (file_nodes != numnodes || sscanf(line, "%d %d %d %d", &from, &to, &made, &failed) != 4)
+			continue;
+		if (from < 0 || to < 0 || from >= numnodes || to >= numnodes)
+			continue;
+		int i = mv_find(from, to);
+		if (i < 0)
+			continue;
+		// (an old record weighs less: a jump may come good with the code)
+		while (made + failed > 40) {
+			made /= 2;
+			failed /= 2;
+		}
+		mv.made[i] = made;
+		mv.failed[i] = failed;
+		n++;
+		if (failed >= 3 && failed > 2 * made) {
+			mv_unlink(from, to);
+			dead++;
+		}
+	}
+	fclose(f);
+	gi.dprintf("%s: the record of %d jumps for %s, %d off the paths\n", __func__, n, level.mapname, dead);
+}
+
 // let a move go, not made and not failed
 static void mv_drop(int me)
 {
@@ -501,8 +585,11 @@ static void mv_end(int me)
 				// one the bots keep failing: off the map's paths till the next load
 				if (mv.failed[i] >= 3 && mv.failed[i] > 2 * mv.made[i]) {
 					mv_unlink(m->from, m->to);
+					mv_stats_dirty = 20;
 				}
 			}
+			if (++mv_stats_dirty >= 20)
+				mv_stats_save();
 		}
 	}
 	mv_bot[me].move = -1;
@@ -773,6 +860,7 @@ qboolean BOTLIB_MoveActive(edict_t *ent)
 	mv_bot[me].kicked = mv_bot[me].was_air = false;
 	mv_bot[me].here_tried = false;
 	mv_bot[me].cidx = -1;
+	mv_bot[me].boxleg = 0;
 
 	mv_bot[me].found = false;
 	mv_bot[me].reach = false;
@@ -1309,6 +1397,17 @@ static qboolean mv_plan_make(edict_t *ent, int me, const bot_move_t *m, const ve
 		vec3_t d1 = { m->a[0] - ent->s.origin[0], m->a[1] - ent->s.origin[1], 0 };
 		VectorNormalize(d1);
 		found = mv_search(&pm, 0, m->a, d1, m->b, -48, 36, 0, m->a[2], true, mv_plan[me].c, mv_plan[me].o, &n, (int)gi.cvar("bot_planhere_budget", "5000", 0)->value, &dg);
+	} else if (box == 4) {
+		// the box climb the players' way: off the floor where they left it
+		// (within 40 along their line), up onto the takeoff still rising,
+		// and from the step that touches it on to the landing
+		vec3_t d1 = { m->a[0] - m->pre[0], m->a[1] - m->pre[1], 0 };
+		float L = VectorNormalize(d1);
+		found = mv_search(&pm, 0, m->a, d1, m->a, -L - 40, -max(L - 40, 16), -L, ent->s.origin[2], false, mv_plan[me].c, mv_plan[me].o, &n1, 5000, &dg);
+		if (found) {
+			dg.best_miss = 1e9f;
+			found = mv_search(&pm, n1, m->a, d, m->b, -96, 60, 0, m->a[2], true, mv_plan[me].c, mv_plan[me].o, &n, 8000, &dg);
+		}
 	} else if (box == 2) {
 		// up onto it alone, stopping there: the move's jump is planned
 		// again from standing on it (both at once ran out of the budget
@@ -1628,7 +1727,7 @@ static void mv_jump_view(edict_t *ent, const bot_move_t *m, bot_input_t *bi, use
 
 static qboolean mv_jump(edict_t *ent, int me, const bot_move_t *m, bot_input_t *bi, usercmd_t *ucmd)
 {
-	vec3_t d, rel, wish;
+	vec3_t d, rel, wish, target0;
 	mv_line(m, d);
 	VectorSubtract(ent->s.origin, m->a, rel);
 	float along = rel[0] * d[0] + rel[1] * d[1];
@@ -1849,6 +1948,69 @@ static qboolean mv_jump(edict_t *ent, int me, const bot_move_t *m, bot_input_t *
 	// its own first, not this one's run-up. Failed (three, and the bots
 	// take another way: mv_end unlinks it)
 	// (once a run-up has been tried: a bot on the stairs up to it is on its way)
+	/*
+	 * A takeoff up on a box, come to by the players in mid-rise off the
+	 * floor below ("bot_boxleg", 1; m->pre, an/pretake.py: a median 75
+	 * away and 45 under it, left at 304 u/s 0.3 s before): the climb is
+	 * one motion of theirs, floor - box - ledge, and from a stand on the
+	 * box its landing (a median 98 over it where no plan was found) is out
+	 * of a jump's reach. Planned from where the bot happened to stand
+	 * under it, 44% of the searches found one. So: to behind their floor
+	 * takeoff on their line, a run at it, and the plan from there.
+	 */
+	if (BOTLIB_RealKeys(ent) && ent->groundentity && m->pre_n > 0 && mv_bot[me].boxleg < 2 && m->a[2] - ent->s.origin[2] > 24 &&
+		fabsf(ent->s.origin[2] - m->pre[2]) < 24 && gi.cvar("bot_boxleg", "1", 0)->value > 0 && gi.cvar("bot_jumpplan", "1", 0)->value > 0 &&
+		!mv_plan[me].tried && ent->client->ps.pmove.pm_type == PM_NORMAL && !lights_camera_action) {
+		vec3_t dp = { m->a[0] - m->pre[0], m->a[1] - m->pre[1], 0 }, start;
+		VectorNormalize(dp);
+		float ap = (ent->s.origin[0] - m->pre[0]) * dp[0] + (ent->s.origin[1] - m->pre[1]) * dp[1];
+		float lp = fabsf((ent->s.origin[0] - m->pre[0]) * dp[1] - (ent->s.origin[1] - m->pre[1]) * dp[0]);
+		float vp = ent->velocity[0] * dp[0] + ent->velocity[1] * dp[1];
+		float sp = sqrtf(ent->velocity[0] * ent->velocity[0] + ent->velocity[1] * ent->velocity[1]);
+		float back = gi.cvar("bot_boxleg_back", "110", 0)->value;
+		VectorMA(m->pre, -back, dp, start);
+		start[2] = ent->s.origin[2];
+		if (mv_bot[me].boxleg == 0) {
+			mv_bot[me].stall = sp < 40 ? mv_bot[me].stall + 1 : 0;
+			if ((ap < -back + 30 && lp < 24) || mv_bot[me].stall > 5) {
+				mv_bot[me].boxleg = 1;
+				mv_bot[me].stall = 0;
+			} else {
+				VectorCopy(start, target0);
+				goto steer0;
+			}
+		}
+		// at it: planned a step or two short of where they left the floor
+		if (lp < 24 && vp >= 180 && ap > -(vp / HZ) - 50 && ap <= 8) {
+			mv_plan[me].tried = true;
+			mv_bot[me].boxleg = 2;
+			qboolean ok = mv_plan_make(ent, me, m, d, 4);
+			if (getenv("DN_POS"))   // BOXLEG temporary
+				gi.dprintf("BOXLEG %d c%d move %d found %d ap %.0f lp %.0f v %.0f\n", (int)level.framenum, me, (int)(m - mv.moves), ok, ap, lp, vp);
+			if (ok) {
+				mv_bot[me].phase = MV_FLIGHT;
+				return true;
+			}
+			mv_plan[me].tried = false;      // none: as before, from here
+		} else if (ap > 8 || (lp > 40 && ap > -40)) {
+			mv_bot[me].boxleg = 2;          // past it, or beside it: as before
+			if (getenv("DN_POS"))   // BOXLEG temporary
+				gi.dprintf("BOXLEG %d c%d move %d missed ap %.0f lp %.0f v %.0f\n", (int)level.framenum, me, (int)(m - mv.moves), ap, lp, vp);
+		} else {
+			VectorMA(m->pre, 24, dp, target0);
+			goto steer0;
+		}
+	}
+	if (0) {
+steer0:
+		VectorSubtract(target0, ent->s.origin, wish);
+		wish[2] = 0;
+		if (VectorNormalize(wish) < 1)
+			VectorCopy(d, wish);
+		mv_jump_view(ent, m, bi, ucmd, RAD2DEG(atan2f(wish[1], wish[0])));
+		mv_keys(bi->viewangles[YAW], wish, ucmd);
+		return true;
+	}
 	if (BOTLIB_RealKeys(ent) && ent->groundentity && m->a[2] - ent->s.origin[2] > 24 && mv_dist_xy(ent->s.origin, m->a) < 260) {
 		// planned as two jumps, from far enough back for a run-up to the first
 		if (gi.cvar("bot_jumpplan", "1", 0)->value > 0 && !mv_plan[me].tried && ent->client->ps.pmove.pm_type == PM_NORMAL &&
