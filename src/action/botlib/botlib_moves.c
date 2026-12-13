@@ -37,6 +37,28 @@
 #define MV_HOP_BACK     400     // ...from this far behind the takeoff
 #define MV_HOP_TIME     0.675f  // a hop's time in the air on the flat: 2 x 270 / 800
 
+#define MV_PLAN_MAX     224
+typedef struct {
+	short   fwd, side, up;
+	short   yaw;            // ANGLE2SHORT
+	byte    msec;
+} mv_cmd_t;
+/*
+ * A jump's launch pad ("bot_pads", 1; bots/nav/<map>.pads, made by the
+ * jump drill's mode 3 and tools/botmatch/an/pads.py): a spot to stand on
+ * and the commands that made the jump from a stand there, run-up and
+ * all. The bot walks to it, stops, steps the commands through the
+ * player movement from where it really stands, and if that comes down
+ * on the landing they are its plan - no search (in the drill 80% of the
+ * searches that found nothing had run out of their budget, at jumps a
+ * plan is found for at other times; a plan flown is made 99%).
+ */
+typedef struct mv_pad_s {
+	vec3_t      o;
+	int         box, n;
+	mv_cmd_t    *c;
+} mv_pad_t;
+
 static struct {
 	char        map[MAX_QPATH];
 	int         numnodes;       // the nav they were made for
@@ -46,6 +68,9 @@ static struct {
 	int         head[MV_HASH];
 	int         *next;
 	int         *made, *failed;         // per move, this map
+	struct mv_pad_s *pads;              // per move: its launch pad (n 0: none)
+	signed char *hint_strat;            // per move: the way of steering that found its plan last, + 1 (0: none yet)
+	float       *hint_along;            // ...and its takeoff along the line
 	float       *diff;                  // how hard, as the share of the map's moves easier (mv_rate)
 } mv;
 
@@ -69,6 +94,8 @@ static struct {
 	qboolean    final;          // ...the one that lands on the takeoff: jump again as it lands
 	int         stall;          // frames a backing-up has stood still
 	qboolean    here_tried;     // a plan from where it stood was searched for (bot_planhere)
+	int         pad_state;      // the jump's launch pad: 0 on the way to it, 2 done with
+	int         pad_t0;
 	int         boxleg;         // a box climb by the players' floor takeoff: 0 to behind it, 1 running at it, 2 done with
 	int         cidx;           // the point of the players' curve in it runs at next (-1: not on it yet, 5: past it)
 	qboolean    kicked;         // its second jump made (its upward speed rose in the air)
@@ -76,12 +103,6 @@ static struct {
 	float       last_vz;
 } mv_bot[MAX_CLIENTS + 1];
 
-#define MV_PLAN_MAX     224
-typedef struct {
-	short   fwd, side, up;
-	short   yaw;            // ANGLE2SHORT
-	byte    msec;
-} mv_cmd_t;
 static struct {
 	mv_cmd_t    c[MV_PLAN_MAX];
 	short       o[MV_PLAN_MAX][3];  // the origin each command leaves, as the movement keeps it
@@ -133,6 +154,14 @@ static unsigned mv_hash(int from, int to)
 	return ((unsigned)from * 7919u + (unsigned)to) % MV_HASH;
 }
 
+static void mv_pads_free(void)
+{
+	for (int i = 0; mv.pads && i < mv.count; i++)
+		free(mv.pads[i].c);
+	free(mv.pads);
+	mv.pads = NULL;
+}
+
 static void mv_index(void)
 {
 	free(mv.next);
@@ -141,6 +170,10 @@ static void mv_index(void)
 	mv.next = malloc(sizeof(int) * (mv.cap ? mv.cap : 1));
 	mv.made = calloc(mv.cap ? mv.cap : 1, sizeof(int));
 	mv.failed = calloc(mv.cap ? mv.cap : 1, sizeof(int));
+	free(mv.hint_strat);
+	free(mv.hint_along);
+	mv.hint_strat = calloc(mv.cap ? mv.cap : 1, 1);
+	mv.hint_along = calloc(mv.cap ? mv.cap : 1, sizeof(float));
 	for (int i = 0; i < MV_HASH; i++)
 		mv.head[i] = -1;
 	for (int i = 0; i < mv.count; i++) {
@@ -194,6 +227,8 @@ void BOTLIB_MovesClear(void)
 	free(mv.made);
 	free(mv.failed);
 	free(mv.diff);
+	free(mv.hint_strat);
+	free(mv.hint_along);
 	memset(&mv, 0, sizeof(mv));
 	for (int i = 0; i <= MAX_CLIENTS; i++)
 		mv_bot[i].move = -1;
@@ -323,6 +358,10 @@ float BOTLIB_MoveCostScale(edict_t *ent, int from, int to)
 }
 
 static void mv_stats_load(void);
+static void mv_pads_load(void);
+static void drill_note(int me, int i, qboolean made, int age);
+static void dpad_note(int me, int i, qboolean made);
+qboolean BOTLIB_DrillPads(void);
 static void mv_load(void)
 {
 	char path[MAX_OSPATH], line[512];
@@ -336,6 +375,9 @@ static void mv_load(void)
 	free(mv.made);
 	free(mv.failed);
 	free(mv.diff);
+	free(mv.hint_strat);
+	free(mv.hint_along);
+	mv_pads_free();
 	memset(&mv, 0, sizeof(mv));
 	for (int i = 0; i <= MAX_CLIENTS; i++)
 		mv_bot[i].move = -1;
@@ -384,6 +426,7 @@ static void mv_load(void)
 		gi.dprintf("%s: %d jumps and ladders for %s\n", __func__, mv.count, level.mapname);
 	mv_rate();
 	mv_stats_load();
+	mv_pads_load();
 }
 
 // the move keys for a horizontal direction, against the view's yaw
@@ -572,6 +615,18 @@ static void mv_end(int me)
 					nodes[m->to].origin[2] - nodes[m->from].origin[2], mv_bot[me].phase, mv_bot[me].tries,
 					e->s.origin[0], e->s.origin[1], e->s.origin[2], nodes[m->to].origin[0], nodes[m->to].origin[1], nodes[m->to].origin[2],
 					m->b[0], m->b[1], m->b[2], m->a[0], m->a[1], m->a[2], (int)level.framenum - mv_bot[me].started);
+			if (BOTLIB_DrillPads()) {
+				dpad_note(me, i, made);
+				mv_bot[me].move = -1;
+				mv_bot[me].phase = MV_IDLE;
+				return;
+			}
+			if (BOTLIB_DrillOn()) {
+				drill_note(me, i, made, (int)level.framenum - mv_bot[me].started);
+				mv_bot[me].move = -1;
+				mv_bot[me].phase = MV_IDLE;
+				return;
+			}
 			if (made) {
 				mv.made[i]++;
 				if (mv.diff && mv.diff[i] >= gi.cvar("bot_hardchain_diff", "0.8", 0)->value)
@@ -765,6 +820,8 @@ qboolean BOTLIB_MoveActive(edict_t *ent)
 	}
 	if (ent->bot.bi.actionflags & ACTION_HOLDPOS)
 		return false;
+	if (BOTLIB_DrillPads())
+		return false;       // the pad finder's jumps only
 	int i = mv_find(ent->bot.current_node, ent->bot.next_node);
 	/*
 	 * The jump after the next node, seen coming ("bot_jumpahead", 0: off, see below). A
@@ -861,6 +918,8 @@ qboolean BOTLIB_MoveActive(edict_t *ent)
 	mv_bot[me].here_tried = false;
 	mv_bot[me].cidx = -1;
 	mv_bot[me].boxleg = 0;
+	mv_bot[me].pad_state = 0;
+	mv_bot[me].pad_t0 = 0;
 
 	mv_bot[me].found = false;
 	mv_bot[me].reach = false;
@@ -1208,8 +1267,33 @@ static void mv_plan_cmd(pmove_t *pm, const mv_cmd_t *c)
 // n0, *n_end is where they end and *pm the state there.
 typedef struct {
 	int     nruns, tried, takeoffs, k, strat;
+	float   along;          // the found plan's takeoff, along the line from the reference
 	float   best_miss, best_dz, best_peak;
 } mv_diag_t;
+
+/*
+ * The players' second press ("bot_plankick", 1): where a double jump of
+ * theirs found ground again in mid-rise (m->kick). The planner's flight
+ * was steered at the landing from the takeoff on, and touched a lip only
+ * where the straight line happened to cross one: in the drill (8696
+ * tries of 648 double jumps) no plan was found for 31% of the tries at
+ * jumps with such a point against 15% of the others, a third of them
+ * high enough and within 40 of the landing. Two more ways of steering
+ * for those: at the kick point until past it or down on it, then at the
+ * landing - plain (5) and strafed (6).
+ */
+static const float *mv_search_kick;
+static float mv_plan_lo = -48;     // the flat search's first takeoff, along the line (the drill's pads: from further back)
+/*
+ * What found a jump's plan last time, tried first ("bot_planhint", 1): the
+ * way of steering and how far short of the takeoff it left the ground. Of
+ * 1884 drill tries with no plan, 80% had run out of the budget, not of
+ * ways (most with a try already high enough), and 84% were at jumps a
+ * plan is found for at other times. And a flight that cannot come to
+ * anything is cut short: falling, 60 under the landing.
+ */
+static int mv_search_hint_strat = -1;
+static float mv_search_hint_along;
 
 static qboolean mv_search(pmove_t *pm, int n0, const vec3_t ref, const vec3_t d, const vec3_t goal, float lo, float hi, float pref,
 	float floor_z, qboolean settle, mv_cmd_t *outc, short (*outo)[3], int *n_end, int budget, mv_diag_t *dg)
@@ -1256,7 +1340,7 @@ static qboolean mv_search(pmove_t *pm, int n0, const vec3_t ref, const vec3_t d,
 			continue;   // a takeoff is from the ground
 		float along = (pre[j].origin[0] * 0.125f - ref[0]) * d[0] + (pre[j].origin[1] * 0.125f - ref[1]) * d[1];
 		if (along >= lo && along <= hi) {
-			key[no] = fabsf(along - pref);
+			key[no] = fabsf(along - (mv_search_hint_strat >= 0 ? Q_clipf(mv_search_hint_along, lo, hi) : pref));
 			order[no++] = j;
 		}
 	}
@@ -1269,7 +1353,13 @@ static qboolean mv_search(pmove_t *pm, int n0, const vec3_t ref, const vec3_t d,
 
 	for (int oi = 0; oi < no; oi++) {
 		int k = order[oi];
-		for (int strat = 0; strat < 5 && dg->nruns < budget; strat++) {
+		static const int order_kick[7] = { 0, 5, 3, 6, 4, 1, 2 };
+		int ns = mv_search_kick ? 7 : 5;
+		for (int si = (mv_search_hint_strat >= 0 && mv_search_hint_strat < ns ? -1 : 0); si < ns && dg->nruns < budget; si++) {
+			int strat = si < 0 ? mv_search_hint_strat : mv_search_kick ? order_kick[si] : si;
+			if (si >= 0 && strat == mv_search_hint_strat && mv_search_hint_strat < ns)
+				continue;       // tried first
+			qboolean kicked = false;
 			pm->s = pre[k];
 			dg->tried++;
 			int n = k;
@@ -1281,6 +1371,16 @@ static qboolean mv_search(pmove_t *pm, int n0, const vec3_t ref, const vec3_t d,
 				mv_cmd_t *c = &fc[n];
 				c->msec = mv_plan_msec(n);
 				float to_g = mv_yaw_to(o, goal);
+				if (strat >= 5 && !kicked) {
+					// past it (against the way from the takeoff's step), or down again
+					vec3_t t0 = { pre[k].origin[0] * 0.125f, pre[k].origin[1] * 0.125f, 0 };
+					float kx = mv_search_kick[0] - t0[0], ky = mv_search_kick[1] - t0[1];
+					if ((o[0] - mv_search_kick[0]) * kx + (o[1] - mv_search_kick[1]) * ky > -8 * sqrtf(kx * kx + ky * ky) / max(sqrtf(kx * kx + ky * ky), 1) * 2 ||
+						(st > 2 && pm->groundentity))
+						kicked = true;
+					else
+						to_g = mv_yaw_to(o, mv_search_kick);
+				}
 				c->yaw = ANGLE2SHORT(to_g);
 				c->side = 0;
 				// 0: keys at the landing all the way; 1: none after the
@@ -1290,7 +1390,7 @@ static qboolean mv_search(pmove_t *pm, int n0, const vec3_t ref, const vec3_t d,
 				// all adds); 4: strafed until 160 off, then at it
 				c->fwd = strat == 1 && st > 0 ? 0 : strat == 2 && dxy < 64 ? 0 : SPEED_RUN;
 				float vx = pm->s.velocity[0] * 0.125f, vy = pm->s.velocity[1] * 0.125f, hv = sqrtf(vx * vx + vy * vy);
-				if (st > 0 && (strat == 3 || (strat == 4 && dxy > 160)) && hv > 50) {
+				if (st > 0 && (strat == 3 || strat == 6 || (strat == 4 && dxy > 160)) && hv > 50) {
 					float vyaw = RAD2DEG(atan2f(vy, vx));
 					float off = anglemod(to_g - vyaw + 180) - 180;
 					float th = hv > 296 ? RAD2DEG(acosf(296 / hv)) : 0;
@@ -1304,6 +1404,9 @@ static qboolean mv_search(pmove_t *pm, int n0, const vec3_t ref, const vec3_t d,
 				VectorCopy(pm->s.origin, fo[n]);
 				if (pm->s.origin[2] * 0.125f - ref[2] > dg->best_peak)
 					dg->best_peak = pm->s.origin[2] * 0.125f - ref[2];
+				if (mv_search_hint_strat >= -1 && gi.cvar("bot_planhint", "1", 0)->value > 0 && !pm->groundentity && pm->s.velocity[2] < 0 &&
+					pm->s.origin[2] * 0.125f < goal[2] - 60 && st > 4)
+					break;          // falling, well under the landing: nothing comes of it
 				if (st > 2 && pm->groundentity) {
 					vec3_t e = { pm->s.origin[0] * 0.125f, pm->s.origin[1] * 0.125f, pm->s.origin[2] * 0.125f };
 					if (mv_dist_xy(e, goal) < dg->best_miss) {
@@ -1343,6 +1446,7 @@ static qboolean mv_search(pmove_t *pm, int n0, const vec3_t ref, const vec3_t d,
 			if (ok) {
 				dg->k = k;
 				dg->strat = strat;
+				dg->along = (pre[k].origin[0] * 0.125f - ref[0]) * d[0] + (pre[k].origin[1] * 0.125f - ref[1]) * d[1];
 				memcpy(outc + n0, prec + n0, sizeof(mv_cmd_t) * (k - n0));
 				memcpy(outo + n0, preo + n0, sizeof(short) * 3 * (k - n0));
 				memcpy(outc + k, fc + k, sizeof(mv_cmd_t) * (n - k));
@@ -1389,8 +1493,15 @@ static qboolean mv_plan_make(edict_t *ent, int me, const bot_move_t *m, const ve
 	pm_passent = ent;
 	int n = 0, n1 = -1;
 	qboolean found;
+	// (the jump's own flight: a box climb's first leg is not it)
+	const float *kick = m->kick_frac > 0 && gi.cvar("bot_plankick", "0", 0)->value > 0 ? m->kick : NULL;
+	mv_search_kick = box == 0 || box == 3 ? kick : NULL;
+	int mi = m - mv.moves;
+	qboolean hint = gi.cvar("bot_planhint", "1", 0)->value > 0 && mv.hint_strat && (box == 0 || box == 3);
+	mv_search_hint_strat = hint && mv.hint_strat[mi] > 0 ? mv.hint_strat[mi] - 1 : hint ? -1 : -2;
+	mv_search_hint_along = hint ? mv.hint_along[mi] : 0;
 	if (!box) {
-		found = mv_search(&pm, 0, m->a, d, m->b, -48, 36, 0, m->a[2], true, mv_plan[me].c, mv_plan[me].o, &n, 8000, &dg);
+		found = mv_search(&pm, 0, m->a, d, m->b, mv_plan_lo, 36, 0, m->a[2], true, mv_plan[me].c, mv_plan[me].o, &n, (int)gi.cvar("bot_planbudget", "8000", 0)->value, &dg);
 	} else if (box == 3) {
 		// from where it is: the run straight at the takeoff, not along the
 		// players' line through it, and the flight steered at the landing
@@ -1406,6 +1517,7 @@ static qboolean mv_plan_make(edict_t *ent, int me, const bot_move_t *m, const ve
 		found = mv_search(&pm, 0, m->a, d1, m->a, -L - 40, -max(L - 40, 16), -L, ent->s.origin[2], false, mv_plan[me].c, mv_plan[me].o, &n1, 5000, &dg);
 		if (found) {
 			dg.best_miss = 1e9f;
+			mv_search_kick = kick;
 			found = mv_search(&pm, n1, m->a, d, m->b, -96, 60, 0, m->a[2], true, mv_plan[me].c, mv_plan[me].o, &n, 8000, &dg);
 		}
 	} else if (box == 2) {
@@ -1424,8 +1536,15 @@ static qboolean mv_plan_make(edict_t *ent, int me, const bot_move_t *m, const ve
 			dg.best_miss = 1e9f;
 			// up there still moving, often past the takeoff already: off
 			// any step of it near enough
+			mv_search_kick = kick;
 			found = mv_search(&pm, n1, m->a, d, m->b, -96, 60, 0, m->a[2], true, mv_plan[me].c, mv_plan[me].o, &n, 8000, &dg);
 		}
+	}
+	mv_search_kick = NULL;
+	mv_search_hint_strat = -1;
+	if (found && hint) {
+		mv.hint_strat[mi] = dg.strat + 1;
+		mv.hint_along[mi] = dg.along;
 	}
 	pm_passent = old_pass;
 	if (getenv("DN_POS"))   // PLAN temporary
@@ -1725,6 +1844,90 @@ static void mv_jump_view(edict_t *ent, const bot_move_t *m, bot_input_t *bi, use
 	mv_view_ent(ent, bi, ucmd, yaw, pitch);
 }
 
+static void mv_pads_load(void)
+{
+	char path[MAX_OSPATH];
+	static char line[24000];
+	FILE *f;
+	int n = 0;
+	cvar_t *game = gi.cvar("game", "action", 0), *botdir = gi.cvar("botdir", "bots", 0);
+
+	mv_pads_free();
+	if (!mv.count || gi.cvar("bot_pads", "0", 0)->value <= 0)
+		return;
+	Q_snprintf(path, sizeof(path), "./%s/%s/nav/%s.pads", game->string[0] ? game->string : "action", botdir->string, level.mapname);
+	if (!(f = fopen(path, "r")))
+		return;
+	mv.pads = calloc(mv.count, sizeof(mv_pad_t));
+	while (mv.pads && fgets(line, sizeof(line), f)) {
+		// from to box x y z n, then n of fwd side up yaw msec
+		char *q = line;
+		if (line[0] == '/')
+			continue;
+		int from = strtol(q, &q, 10), to = strtol(q, &q, 10), box = strtol(q, &q, 10);
+		float x = strtof(q, &q), y = strtof(q, &q), z = strtof(q, &q);
+		int cn = strtol(q, &q, 10);
+		if (cn < 4 || cn > MV_PLAN_MAX || from < 0 || to < 0 || from >= numnodes || to >= numnodes)
+			continue;
+		int i = mv_find(from, to);
+		if (i < 0 || mv.pads[i].n)
+			continue;
+		mv_cmd_t *c = malloc(sizeof(mv_cmd_t) * cn);
+		if (!c)
+			break;
+		int k;
+		for (k = 0; k < cn; k++) {
+			char *e;
+			c[k].fwd = strtol(q, &e, 10);
+			if (e == q)
+				break;
+			c[k].side = strtol(e, &q, 10);
+			c[k].up = strtol(q, &q, 10);
+			c[k].yaw = strtol(q, &q, 10);
+			c[k].msec = strtol(q, &q, 10);
+		}
+		if (k < cn) {
+			free(c);
+			continue;
+		}
+		VectorSet(mv.pads[i].o, x, y, z);
+		mv.pads[i].box = box;
+		mv.pads[i].n = cn;
+		mv.pads[i].c = c;
+		n++;
+	}
+	fclose(f);
+	gi.dprintf("%s: launch pads for %d of the jumps of %s\n", __func__, n, level.mapname);
+}
+
+// the pad's commands stepped from where the bot stands: its plan if they
+// come down on the landing
+static qboolean mv_pad_try(edict_t *ent, int me, const bot_move_t *m, const mv_pad_t *pad)
+{
+	pmove_t pm;
+	mv_plan_pm(ent, &pm);
+	edict_t *old_pass = pm_passent;
+	pm_passent = ent;
+	for (int i = 0; i < pad->n; i++) {
+		mv_plan[me].c[i] = pad->c[i];
+		mv_plan[me].c[i].msec = mv_plan_msec(i);
+		mv_plan_cmd(&pm, &mv_plan[me].c[i]);
+		gi.Pmove(&pm);
+		VectorCopy(pm.s.origin, mv_plan[me].o[i]);
+	}
+	pm_passent = old_pass;
+	vec3_t e = { pm.s.origin[0] * 0.125f, pm.s.origin[1] * 0.125f, pm.s.origin[2] * 0.125f };
+	qboolean ok = pm.groundentity && mv_dist_xy(e, m->b) < 64 && fabsf(e[2] - m->b[2]) < 16;
+	if (getenv("DN_POS"))   // PAD temporary
+		gi.dprintf("PADTRY %d c%d move %d ok %d off %.0f miss %.0f dz %.0f\n", (int)level.framenum, me, (int)(m - mv.moves), ok, mv_dist_xy(ent->s.origin, pad->o), mv_dist_xy(e, m->b), e[2] - m->b[2]);
+	if (ok) {
+		mv_plan[me].n = pad->n;
+		mv_plan[me].idx = 0;
+		mv_plan[me].on = true;
+	}
+	return ok;
+}
+
 static qboolean mv_jump(edict_t *ent, int me, const bot_move_t *m, bot_input_t *bi, usercmd_t *ucmd)
 {
 	vec3_t d, rel, wish, target0;
@@ -1948,6 +2151,39 @@ static qboolean mv_jump(edict_t *ent, int me, const bot_move_t *m, bot_input_t *
 	// its own first, not this one's run-up. Failed (three, and the bots
 	// take another way: mv_end unlinks it)
 	// (once a run-up has been tried: a bot on the stairs up to it is on its way)
+	// its launch pad: there, stopped, and the pad's commands tried
+	if (mv.pads && mv.pads[m - mv.moves].n && mv_bot[me].pad_state < 2 && BOTLIB_RealKeys(ent) && ent->groundentity && !BOTLIB_DrillPads() &&
+		gi.cvar("bot_pads", "0", 0)->value > 0 && ent->client->ps.pmove.pm_type == PM_NORMAL && !lights_camera_action) {
+		const mv_pad_t *pad = &mv.pads[m - mv.moves];
+		float dist = mv_dist_xy(ent->s.origin, pad->o), sp = sqrtf(ent->velocity[0] * ent->velocity[0] + ent->velocity[1] * ent->velocity[1]);
+		if (!mv_bot[me].pad_t0)
+			mv_bot[me].pad_t0 = level.framenum;
+		if (fabsf(ent->s.origin[2] - pad->o[2]) > 24 || dist > 400 || level.framenum - mv_bot[me].pad_t0 > 4 * HZ) {
+			mv_bot[me].pad_state = 2;       // not to be had: as before
+			if (getenv("DN_POS"))   // PAD temporary
+				gi.dprintf("PADOUT %d c%d move %d dist %.0f dz %.0f age %d\n", (int)level.framenum, me, (int)(m - mv.moves), dist, ent->s.origin[2] - pad->o[2], (int)level.framenum - mv_bot[me].pad_t0);
+		} else if (dist <= gi.cvar("bot_pad_near", "10", 0)->value && sp < 20) {
+			mv_bot[me].pad_state = 2;
+			mv_plan[me].tried = true;
+			if (mv_pad_try(ent, me, m, pad)) {
+				mv_bot[me].phase = MV_FLIGHT;
+				return true;
+			}
+			mv_plan[me].tried = false;
+		} else {
+			// to it: flat out, then coasting, then steps
+			VectorSubtract(pad->o, ent->s.origin, wish);
+			wish[2] = 0;
+			VectorNormalize(wish);
+			mv_jump_view(ent, m, bi, ucmd, mv_yaw_to(ent->s.origin, m->a));
+			float stop = sp * sp / 2400 + sp * 0.1f;    // about what friction takes to stand
+			if (dist > stop + 6 && !(dist < 40 && sp > 140))
+				mv_keys(bi->viewangles[YAW], wish, ucmd);
+			else
+				ucmd->forwardmove = ucmd->sidemove = 0;
+			return true;
+		}
+	}
 	/*
 	 * A takeoff up on a box, come to by the players in mid-rise off the
 	 * floor below ("bot_boxleg", 1; m->pre, an/pretake.py: a median 75
@@ -2570,4 +2806,348 @@ qboolean BOTLIB_MoveBusy(edict_t *ent)
 {
 	int me = ent - g_edicts;
 	return me >= 1 && me <= MAX_CLIENTS && mv.count > 0 && mv_bot[me].move >= 0 && mv_bot[me].move < mv.count;
+}
+
+/*
+ * The jump drill ("bot_jumpdrill" 1; 2: every jump, not the double ones
+ * alone), for the record of what the bots make of the players' jumps: no
+ * fights, no pieces of the players' - each bot is put on a node 250-600
+ * from a jump's takeoff on its floor, given the landing's node for a
+ * goal over the jump's link, and the jump's end (or 14 s) is written as
+ * a DRILL line; then the next jump of the list. Nothing is unlinked.
+ */
+static struct { int move, start, until, node; float dist; qboolean began; } drill[MAX_CLIENTS + 1];
+static int drill_next;
+static struct { int move, cand, stage, at; vec3_t spot; int box; } dpad[MAX_CLIENTS + 1];
+static qboolean dpad_tick(edict_t *ent, int me);
+
+qboolean BOTLIB_DrillOn(void)
+{
+	static cvar_t *cv;
+	if (!cv)
+		cv = gi.cvar("bot_jumpdrill", "0", 0);
+	return cv->value > 0;
+}
+
+static void drill_note(int me, int i, qboolean made, int age)
+{
+	if (me < 1 || me > MAX_CLIENTS || drill[me].move != i || drill[me].until <= 0)
+		return;
+	const bot_move_t *m = &mv.moves[i];
+	gi.dprintf("DRILL %d c%d move %d z2 %.0f made %d age %d total %d startdist %.0f rise %.0f across %.0f players %d pre %d run %d\n", (int)level.framenum, me, i, m->z2, made, age,
+		(int)level.framenum - drill[me].start, drill[me].dist, m->b[2] - m->a[2], mv_dist_xy(m->a, m->b), m->count, m->pre_n, m->run_n);
+	drill[me].until = 0;
+}
+
+qboolean BOTLIB_DrillTick(edict_t *ent)
+{
+	int me = ent - g_edicts;
+	if (!BOTLIB_DrillOn() || me < 1 || me > MAX_CLIENTS)
+		return false;
+	mv_load();
+	if (!mv.count || ent->health <= 0 || ent->solid == SOLID_NOT || lights_camera_action || !team_round_going) {
+		drill[me].until = 0;
+		if (dpad[me].stage)
+			dpad[me].stage = 0;
+		return true;
+	}
+	if (BOTLIB_DrillPads())
+		return dpad_tick(ent, me);
+	if (drill[me].until > 0) {
+		const bot_move_t *m = &mv.moves[drill[me].move];
+		if (mv_bot[me].move == drill[me].move)
+			drill[me].began = true;
+		if (level.framenum > drill[me].until) {
+			gi.dprintf("DRILL %d c%d move %d z2 %.0f made -1 age 0 total %d startdist %.0f rise %.0f across %.0f players %d pre %d run %d began %d\n", (int)level.framenum, me, drill[me].move, m->z2,
+				(int)level.framenum - drill[me].start, drill[me].dist, m->b[2] - m->a[2], mv_dist_xy(m->a, m->b), m->count, m->pre_n, m->run_n, drill[me].began);
+			drill[me].until = 0;
+			mv_drop(me);
+		} else {
+			// kept on its way (the bot library picks goals of its own)
+			if (mv_bot[me].move < 0 && !mv_plan[me].on && ent->bot.goal_node != m->to && ent->groundentity) {
+				if (BOTLIB_CanGotoNode(ent, m->to, false)) {
+					ent->bot.goal_node = m->to;
+					ent->bot.state = BOT_MOVE_STATE_MOVE;
+				}
+			}
+			return true;
+		}
+	}
+	if (!ent->groundentity || mv_bot[me].move >= 0 || mv_plan[me].on)
+		return true;
+	// the next jump, and a node to start from
+	float all = gi.cvar("bot_jumpdrill", "0", 0)->value;
+	for (int tries = 0; tries < 6; tries++) {
+		int i = drill_next++ % mv.count;
+		const bot_move_t *m = &mv.moves[i];
+		if (m->kind != BOT_MOVE_JUMP || (all < 2 && m->z2 <= 0) || mv_find(m->from, m->to) != i)
+			continue;
+		for (int k = 0; k < 12; k++) {
+			int n = rand() % numnodes;
+			float dn = mv_dist_xy(nodes[n].origin, m->a);
+			if (dn < 250 || dn > 600 || fabsf(nodes[n].origin[2] - m->a[2]) > 48 || nodes[n].num_links <= 0)
+				continue;
+			vec3_t at = { nodes[n].origin[0], nodes[n].origin[1], nodes[n].origin[2] + 2 };
+			trace_t tr = gi.trace(at, ent->mins, ent->maxs, at, ent, MASK_PLAYERSOLID);
+			if (tr.startsolid || tr.allsolid)
+				continue;
+			vec3_t old;
+			VectorCopy(ent->s.origin, old);
+			int oc = ent->bot.current_node;
+			VectorCopy(at, ent->s.origin);
+			ent->bot.current_node = n;
+			qboolean ok = BOTLIB_CanGotoNode(ent, m->to, false);
+			// over the jump's link, and not by another on the way
+			qboolean via = false;
+			for (int j = 0; ok && j + 1 < ent->bot.node_list_count && j + 1 < MAX_NODELIST; j++) {
+				if (ent->bot.node_list[j] == m->from && ent->bot.node_list[j + 1] == m->to) {
+					via = true;
+					break;
+				}
+				int o = mv_find(ent->bot.node_list[j], ent->bot.node_list[j + 1]);
+				if (o >= 0 && mv.moves[o].kind == BOT_MOVE_JUMP)
+					break;
+			}
+			if (!via) {
+				VectorCopy(old, ent->s.origin);
+				ent->bot.current_node = oc;
+				continue;
+			}
+			VectorClear(ent->velocity);
+			VectorCopy(ent->s.origin, ent->s.old_origin);
+			for (int a = 0; a < 3; a++)
+				ent->client->ps.pmove.origin[a] = COORD2SHORT(ent->s.origin[a]);
+			ent->s.event = EV_PLAYER_TELEPORT;
+			gi.linkentity(ent);
+			ent->bot.goal_node = m->to;
+			ent->bot.state = BOT_MOVE_STATE_MOVE;
+			drill[me].move = i;
+			drill[me].start = level.framenum;
+			drill[me].until = level.framenum + 14 * HZ;
+			drill[me].node = n;
+			drill[me].dist = dn;
+			drill[me].began = false;
+			return true;
+		}
+	}
+	return true;
+}
+
+/*
+ * The drill's pad finder ("bot_jumpdrill" 3; "bot_drill_mod"/"bot_drill_rem"
+ * share the jumps out over several servers; "bot_padout" is the file the
+ * pads are appended to): each jump in turn, each candidate spot in turn -
+ * 130, 180 and 90 back from the takeoff along the line to the landing,
+ * and along the players' own line in, or for a box climb 110 and 160
+ * behind their floor takeoff. The bot is stood on the spot, the plan is
+ * searched for from that stand with a budget no game has ("bot_planbudget"),
+ * flown, and one that is made to its end is written with its commands.
+ */
+static byte *dpad_done;
+static int dpad_next;
+
+qboolean BOTLIB_DrillPads(void)
+{
+	return BOTLIB_DrillOn() && gi.cvar("bot_jumpdrill", "0", 0)->value >= 3;
+}
+
+// candidate `cand` of a jump's pad: 1 and the spot, 0 no ground to stand on there, -1 past the last
+static int dpad_spot(const bot_move_t *m, int cand, vec3_t spot, vec3_t dir, int *box)
+{
+	static const float back[4] = { 130, 180, 90, 240 }, turn[5] = { 0, 30, -30, 60, -60 };
+	vec3_t from;
+	float L, ang;
+	*box = 0;
+	if (m->pre_n > 0) {
+		// a box climb: behind the players' floor takeoff, on their line and beside it
+		if (cand >= 12)
+			return -1;
+		VectorSet(dir, m->a[0] - m->pre[0], m->a[1] - m->pre[1], 0);
+		VectorCopy(m->pre, from);
+		L = back[cand % 4] - 20;
+		ang = turn[cand / 4];
+		*box = 4;
+	} else if (cand == 0) {
+		// where the players were 0.6 s before it
+		if (m->run_n <= 0)
+			return 0;
+		VectorSet(dir, m->a[0] - m->run[0], m->a[1] - m->run[1], 0);
+		VectorCopy(m->a, from);
+		L = VectorNormalize(dir);
+		ang = 0;
+		if (L < 60)
+			return 0;
+	} else {
+		if (cand > 20)
+			return -1;
+		VectorSet(dir, m->b[0] - m->a[0], m->b[1] - m->a[1], 0);
+		VectorCopy(m->a, from);
+		L = back[(cand - 1) % 4];
+		ang = turn[(cand - 1) / 4];
+	}
+	VectorNormalize(dir);
+	if (ang) {
+		float c = cosf(DEG2RAD(ang)), sn = sinf(DEG2RAD(ang)), x = dir[0], y = dir[1];
+		dir[0] = x * c - y * sn;
+		dir[1] = x * sn + y * c;
+	}
+	vec3_t top = { from[0] - dir[0] * L, from[1] - dir[1] * L, from[2] + 24 }, bot = { top[0], top[1], from[2] - 48 };
+	static const vec3_t mins = { -16, -16, -24 }, maxs = { 16, 16, 32 };
+	trace_t tr = gi.trace(top, mins, maxs, bot, NULL, MASK_PLAYERSOLID);
+	if (tr.startsolid || tr.allsolid || tr.fraction >= 1 || tr.plane.normal[2] < 0.7f || fabsf(tr.endpos[2] - from[2]) > 24)
+		return 0;
+	// and the way from it to the takeoff open (a wall between: not a run-up)
+	vec3_t s1 = { tr.endpos[0], tr.endpos[1], tr.endpos[2] + 18 }, e1 = { from[0], from[1], from[2] + 18 };
+	trace_t t2 = gi.trace(s1, mins, maxs, e1, NULL, MASK_PLAYERSOLID);
+	if (t2.fraction < 0.8f)
+		return 0;
+	VectorCopy(tr.endpos, spot);
+	spot[2] += 0.25f;
+	return 1;
+}
+
+static void dpad_write(int me, const bot_move_t *m)
+{
+	cvar_t *out = gi.cvar("bot_padout", "", 0);
+	FILE *f = out->string[0] ? fopen(out->string, "a") : NULL;
+	if (!f)
+		return;
+	fprintf(f, "%d %d %d %.2f %.2f %.2f %d", m->from, m->to, dpad[me].box, dpad[me].spot[0], dpad[me].spot[1], dpad[me].spot[2], mv_plan[me].n);
+	for (int i = 0; i < mv_plan[me].n; i++)
+		fprintf(f, " %d %d %d %d %d", mv_plan[me].c[i].fwd, mv_plan[me].c[i].side, mv_plan[me].c[i].up, mv_plan[me].c[i].yaw, mv_plan[me].c[i].msec);
+	fprintf(f, "\n");
+	fclose(f);
+}
+
+// a drilled pad's jump has ended
+static void dpad_note(int me, int i, qboolean made)
+{
+	if (dpad[me].stage != 2 || dpad[me].move != i)
+		return;         // (not its drilled jump)
+	const bot_move_t *m = &mv.moves[i];
+	qboolean flown = mv_plan[me].idx >= mv_plan[me].n && mv_plan[me].n > 0;
+	gi.dprintf("PADEND %d c%d move %d cand %d made %d flown %d z2 %.0f\n", (int)level.framenum, me, i, dpad[me].cand, made, flown, m->z2);
+	// (made and not flown to the plan's last step: down on the landing before its last, standing steps)
+	if (made && dpad_done && !dpad_done[i]) {
+		dpad_done[i] = 1;
+		dpad_write(me, m);
+	}
+	dpad[me].stage = 0;
+	dpad[me].cand++;
+}
+
+static qboolean dpad_tick(edict_t *ent, int me)
+{
+	if (!dpad_done)
+		dpad_done = calloc(mv.count, 1);
+	if (!dpad_done)
+		return true;
+	if (dpad[me].stage == 2) {
+		// flying it (its end comes by mv_end); cut off after 8 s
+		if (level.framenum - dpad[me].at > 8 * HZ) {
+			mv_drop(me);
+			mv_plan[me].on = false;
+			dpad[me].stage = 0;
+			dpad[me].cand++;
+		}
+		return true;
+	}
+	if (dpad[me].stage == 1) {
+		// stood on the spot - put back on it each frame, the bot library
+		// walks - and the search from exactly there
+		VectorCopy(dpad[me].spot, ent->s.origin);
+		VectorClear(ent->velocity);
+		for (int a = 0; a < 3; a++) {
+			ent->client->ps.pmove.origin[a] = COORD2SHORT(ent->s.origin[a]);
+			ent->client->ps.pmove.velocity[a] = 0;
+		}
+		gi.linkentity(ent);
+		if (level.framenum - dpad[me].at > 20) {
+			dpad[me].stage = 0;     // never on the ground there
+			dpad[me].cand++;
+			return true;
+		}
+		if (!ent->groundentity || level.framenum - dpad[me].at < 3)
+			return true;
+		const bot_move_t *m = &mv.moves[dpad[me].move];
+		vec3_t spot, dir;
+		int box;
+		dpad_spot(m, dpad[me].cand, spot, dir, &box);
+		vec3_t d;
+		mv_line(m, d);
+		mv_plan_lo = -220;
+		qboolean found = !dpad_done[dpad[me].move] && mv_plan_make(ent, me, m, box ? d : dir, box);
+		mv_plan_lo = -48;
+		if (!found) {
+			dpad[me].stage = 0;
+			dpad[me].cand++;
+			return true;
+		}
+		mv_bot[me].move = dpad[me].move;
+		mv_bot[me].phase = MV_FLIGHT;
+		mv_bot[me].started = level.framenum;
+		mv_bot[me].tries = 0;
+		mv_bot[me].via = mv_bot[me].launched = false;
+		mv_bot[me].kick_at = 0;
+		mv_bot[me].air = 0;
+		mv_bot[me].hop = mv_bot[me].final = false;
+		mv_bot[me].stall = 0;
+		mv_bot[me].kicked = mv_bot[me].was_air = false;
+		mv_bot[me].pad_state = 2;
+		mv_bot[me].boxleg = 2;
+		mv_bot[me].cidx = 5;
+		dpad[me].stage = 2;
+		dpad[me].at = level.framenum;
+		dpad[me].box = box;
+		return true;
+	}
+	if (mv_bot[me].move >= 0 || mv_plan[me].on)
+		return true;
+	// the next candidate of its jump, or the next jump
+	int mod = max((int)gi.cvar("bot_drill_mod", "1", 0)->value, 1), rem = (int)gi.cvar("bot_drill_rem", "0", 0)->value;
+	for (int guard = 0; guard < 4000; guard++) {
+		vec3_t spot, dir;
+		int box, sp = 0;
+		if (dpad[me].move < 0 || dpad[me].move >= mv.count || dpad_done[dpad[me].move] ||
+			(sp = dpad_spot(&mv.moves[dpad[me].move], dpad[me].cand, spot, dir, &box)) < 0) {
+			if (dpad_next >= mv.count)
+				return true;        // through the list: done
+			dpad[me].move = dpad_next++ % mv.count;
+			dpad[me].cand = 0;
+			sp = 0;
+			const bot_move_t *m = &mv.moves[dpad[me].move];
+			if (m->kind != BOT_MOVE_JUMP || dpad[me].move % mod != rem || dpad_done[dpad[me].move]) {
+				dpad[me].move = -1;
+				continue;
+			}
+		}
+		if (sp <= 0 && (sp = dpad_spot(&mv.moves[dpad[me].move], dpad[me].cand, spot, dir, &box)) <= 0) {
+			if (sp < 0)
+				dpad[me].move = -1;
+			else
+				dpad[me].cand++;
+			continue;
+		}
+		trace_t tr = gi.trace(spot, ent->mins, ent->maxs, spot, ent, MASK_PLAYERSOLID);
+		if (tr.startsolid || tr.allsolid) {
+			dpad[me].cand++;        // (another bot on it, too: the next one)
+			continue;
+		}
+		VectorCopy(spot, ent->s.origin);
+		VectorCopy(spot, ent->s.old_origin);
+		VectorCopy(spot, dpad[me].spot);
+		VectorClear(ent->velocity);
+		for (int a = 0; a < 3; a++) {
+			ent->client->ps.pmove.origin[a] = COORD2SHORT(ent->s.origin[a]);
+			ent->client->ps.pmove.velocity[a] = 0;
+		}
+		ent->s.event = EV_PLAYER_TELEPORT;
+		ent->groundentity = NULL;
+		gi.linkentity(ent);
+		ent->bot.goal_node = INVALID;
+		dpad[me].stage = 1;
+		dpad[me].at = level.framenum;
+		return true;
+	}
+	return true;
 }

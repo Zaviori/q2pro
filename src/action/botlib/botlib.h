@@ -444,6 +444,8 @@ typedef struct {
 	float   pre_speed;      // ...and how fast
 } bot_move_t;
 qboolean BOTLIB_MovePlanStep(edict_t *ent, usercmd_t *ucmd);
+qboolean BOTLIB_DrillOn(void);
+qboolean BOTLIB_DrillTick(edict_t *ent);
 void BOTLIB_LadderBegin(edict_t *ent, const vec3_t a, const vec3_t b, float z2, float yaw);
 qboolean BOTLIB_LadderRun(edict_t *ent, bot_input_t *bi, usercmd_t *ucmd);
 void BOTLIB_LadderEnd(edict_t *ent);

@@ -706,7 +706,50 @@ takeoff within 40 of theirs). 5 games to 4: 49 such plans, 34 found
 searches are not these: a bot a floor down from a takeoff the players
 walked to.
 
-Temporary lines added: BOXLEG, CURVE, HERECAND, PLANHERE, FLNONE, LEDGEPIECE, HOPLAND, OPSYNC, AHEAD, the
+314ac0e1 (the record, the box climbs, the .moves with the floor
+takeoffs) is on the AWS server since 13 Dec, late (library before it
+`gamearm64.so.bak-movestats-20261213`, moves `gangsta.moves.bak-20261213`;
+17 slow frames in 150 s, one over 50 ms; the server writes its
+gangsta.movestats).
+
+**The jump drill** (`bot_jumpdrill` 1, 2 every jump; `BOTLIB_DrillTick`;
+`BOTS=7 game.sh` for 14 bots; `an/drill.py`): no fights, no pieces - a
+bot is put on a node 250-600 from a jump's takeoff, sent over it to the
+landing's node, and the end is a DRILL line. 8696 tries of 648 double
+jumps: made 73%. A plan found and flown: 51% of the tries, made 99%.
+No plan found: 21%, made 41% (2.7 s made, 4.2 failed). Come off the
+plan: 16%, made 75% (92% of those after the takeoff, off by a median
+8). Never reached in 14 s: 8%. Of 454 jumps tried 3+ times, 16 never
+made, 62 under half (42% of the failures). By the rise: 78-84% to 96
+up, 65% at 120-150, 51% over. The searches that found nothing: 80% had
+run out of the budget (50% with a try already high enough), 11% tried
+every way and missed, 6% had no takeoff in reach; 84% were at jumps a
+plan is found for at other times; the 21 never found are a median 532
+across.
+- `bot_plankick` (the flight steered at the players' second-press point
+  first, two more ways): 22% none found either way, 73% made. Off.
+- `bot_planhint` 1 (what found the jump's plan last, tried first; a
+  flight falling 60 under the landing cut short): 2051 pmoves a search
+  against 2157-2291, found 67% as before. On; no more than that.
+- **Launch pads** (`bot_pads`, off; drill mode 3 with `bot_padout`,
+  `bot_drill_mod/rem`, `bot_planbudget` 30000; `an/pads.py`; `<map>.pads`):
+  the finder stands a bot on up to 21 spots a jump (the players' place
+  0.6 s before; 90-240 back at 0, 30 and 60 degrees aside), searches
+  from the stand, flies it, and writes a made one's spot and commands.
+  1563 of 2005 jumps got one (75% of the doubles), 89% of the plans
+  flown made. In a game the bot walks to the pad, stops, steps the
+  commands from where it stands and flies them if they land. 5 games to
+  4: 312 pad tries, 175 verified (the bot a mean 5.5 units off; a
+  failed one lands a mean 93 from the landing), those made 95% - in
+  3.1 s against 1.7-1.8, the moves 23.5% of the time against 19.9 and
+  at 203 u/s against 218, and the jumps as a whole no better: doubles
+  74% against 73, singles 80 against 81. The pads are the jumps the
+  planner can do anyway; the ones with none are made 65%. Off.
+  (Two finder bugs on the way: a pad written at any jump's end, not the
+  drilled one's - a median 724 from its takeoff; and the hint arrays
+  freed in mv_rate, a heap fault 37 s into every game.)
+
+Temporary lines added: DRILL, PAD*, BOXLEG, CURVE, HERECAND, PLANHERE, FLNONE, LEDGEPIECE, HOPLAND, OPSYNC, AHEAD, the
 OPF line's `dz along lat pspeed`, the POS line's three last fields
 (why no piece, the bot library's state, the goal's kind).
 

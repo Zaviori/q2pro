@@ -1841,6 +1841,10 @@ static void BOTLIB_Think_(edict_t* self)
 	PROF(5, BOTLIB_FindVisibleAllies(self)); // Find visible allies
 	PROF(9, BOTLIB_Radio(self, &ucmd));
 	PROF(1, self->bot.see_enemies = BOTLIB_FindEnemy(self)); // Find visible enemies
+	if (BOTLIB_DrillTick(self)) {   // the jump drill: nobody is fought
+		self->bot.see_enemies = false;
+		self->enemy = NULL;
+	}
 	BOTLIB_KnowUpdate(self);	// what it hears; places it finds empty
 	PROF(10, BOTLIB_Reload(self)); // Reload the weapon if needed
 

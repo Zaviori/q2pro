@@ -4893,6 +4893,8 @@ static qboolean op_active(edict_t *self, int me);
 // once a frame: asked from the think and from the input
 qboolean BOTLIB_OpeningActive(edict_t *self)
 {
+	if (BOTLIB_DrillOn())
+		return false;
 	static int asked_at[MAX_CLIENTS + 1];
 	static qboolean answer[MAX_CLIENTS + 1];
 	int me = self - g_edicts;
