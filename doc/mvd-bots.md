@@ -617,7 +617,29 @@ With everything since the morning the round's start is the players'
 by distance: ground run 10 s after ACTION! 2136-2178 (players 2217,
 2036 this morning), off the start spot 697-715 (694; 550).
 
-Temporary lines added: FLNONE, LEDGEPIECE, HOPLAND, OPSYNC, AHEAD, the
+**The path's jumps planned from where the bot is** (`bot_planhere`,
+`mv_here` in `BOTLIB_MoveActive`: the jump that is the path's next link,
+or the one after the next node, searched for with the run straight at
+the takeoff - `mv_plan_make` box 3 - once a move per 3 s; a plan found is
+the move, in flight, and the path is put on the jump's link). A jump is
+seldom run at: of 297 met as the next link (3 x 240 s) 121 were first
+seen within 40 of the takeoff (the median 46), 129 with the bot under
+150 u/s toward it, 14 across its line, 25 being run at.
+- 1 (the default; 40-200 off, 150 u/s at it, within 70 degrees of the
+  players' line): 66 searches in 3 x 480 s, 29 found, 27 of 27 ended
+  made, a median 1.5 s. Too few to show in anything.
+- 2 (from a stand too, anywhere behind the takeoff): 189 searches, 66
+  found, 54 of 60 made (33 doubles a median 1.7 s) - and nothing gained
+  overall: double jumps made 69% against 68, the match 33 against 34,
+  the bot library's path 20% of the time against 16 and slower, the
+  planner's heavy frames (4000+ pmoves) 242 against 139. Off.
+- (In the move's own approach phase it ran 9 times: a move begins with
+  the bot at the takeoff.)
+Not deployed. What the jumps want is not the detour gone but the bot
+coming to them at a run, which is the path's doing, or a plan from the
+stand at the takeoff itself.
+
+Temporary lines added: HERECAND, PLANHERE, FLNONE, LEDGEPIECE, HOPLAND, OPSYNC, AHEAD, the
 OPF line's `dz along lat pspeed`, the POS line's three last fields
 (why no piece, the bot library's state, the goal's kind).
 

@@ -68,6 +68,7 @@ static struct {
 	qboolean    hop;            // in the air on a hop of its run-up
 	qboolean    final;          // ...the one that lands on the takeoff: jump again as it lands
 	int         stall;          // frames a backing-up has stood still
+	qboolean    here_tried;     // a plan from where it stood was searched for (bot_planhere)
 	qboolean    kicked;         // its second jump made (its upward speed rose in the air)
 	qboolean    was_air;
 	float       last_vz;
@@ -539,6 +540,70 @@ qboolean BOTLIB_MoveStartAt(edict_t *ent, const vec3_t takeoff, const vec3_t lan
 	return true;
 }
 
+/*
+ * The jump the path comes to next, planned from where the bot is
+ * ("bot_planhere", 1) while it runs at the takeoff's node from any side:
+ * a move began only at that node, the bot all but stood there, and the
+ * jump was 120 units back, round and a run at it. A plan found is the
+ * move, in flight, and the path is put on the jump's link; none found,
+ * nothing is changed, and that move is not searched for again for 3 s
+ * (a search that fails costs its whole budget).
+ */
+static struct { int move, frame; } mv_here_at[MAX_CLIENTS + 1];
+
+static qboolean mv_here(edict_t *ent, int me, int j)
+{
+	const bot_move_t *m = &mv.moves[j];
+	if (m->kind != BOT_MOVE_JUMP || !ent->groundentity || ent->client->leg_damage || !BOTLIB_RealKeys(ent) || mv_plan[me].on ||
+		ent->client->ps.pmove.pm_type != PM_NORMAL || lights_camera_action || gi.cvar("bot_jumpplan", "1", 0)->value <= 0 ||
+		fabsf(m->a[2] - ent->s.origin[2]) > 24 || (mv.diff && mv.diff[j] > BOTLIB_PathSkillCap(ent)))
+		return false;
+	if ((mv_here_at[me].move == j && level.framenum - mv_here_at[me].frame < 3 * HZ) || level.framenum - mv_here_at[me].frame < 3)
+		return false;
+	vec3_t d = { m->b[0] - m->a[0], m->b[1] - m->a[1], 0 }, d1 = { m->a[0] - ent->s.origin[0], m->a[1] - ent->s.origin[1], 0 };
+	VectorNormalize(d);
+	float dist = VectorNormalize(d1), v1 = ent->velocity[0] * d1[0] + ent->velocity[1] * d1[1];
+	if (getenv("DN_POS") && dist <= 260) {  // HERECAND temporary
+		static int cand_at[MAX_CLIENTS + 1], cand_mv[MAX_CLIENTS + 1];
+		if (cand_mv[me] != j || level.framenum - cand_at[me] > 30 || dist < 60) {
+			gi.dprintf("HERECAND %d c%d move %d dist %.0f v %.0f cos %.2f speed %.0f first %d\n", (int)level.framenum, me, j, dist, v1, d1[0] * d[0] + d1[1] * d[1],
+				sqrtf(ent->velocity[0] * ent->velocity[0] + ent->velocity[1] * ent->velocity[1]), cand_mv[me] != j || level.framenum - cand_at[me] > 30);
+			cand_mv[me] = j;
+			cand_at[me] = level.framenum;
+		}
+	}
+	// running at it, and not across the players' line by more than 70 degrees
+	// (2: from a stand too, and from anywhere behind the takeoff - the jump
+	// is the path's next link a median 46 units from it and the bot slow:
+	// of 297 so met, 25 were being run at)
+	qboolean wide = gi.cvar("bot_planhere", "1", 0)->value >= 2;
+	if (dist < 40 || dist > gi.cvar("bot_planhere_far", "200", 0)->value || v1 < (wide ? -50 : 150) || d1[0] * d[0] + d1[1] * d[1] < (wide ? 0 : 0.34f))
+		return false;
+	mv_here_at[me].move = j;
+	mv_here_at[me].frame = level.framenum;
+	qboolean found = mv_plan_make(ent, me, m, d, 3);
+	if (getenv("DN_POS"))   // PLANHERE temporary
+		gi.dprintf("PLANHERE %d c%d move %d found %d dist %.0f v %.0f cos %.2f z2 %.0f\n", (int)level.framenum, me, j, found, dist, v1, d1[0] * d[0] + d1[1] * d[1], m->z2);
+	if (!found)
+		return false;
+	mv_bot[me].move = j;
+	mv_bot[me].phase = MV_FLIGHT;
+	mv_bot[me].started = level.framenum;
+	mv_bot[me].tries = 0;
+	mv_bot[me].via = mv_bot[me].launched = false;
+	mv_bot[me].kick_at = 0;
+	mv_bot[me].air = 0;
+	mv_bot[me].hop = mv_bot[me].final = false;
+	mv_bot[me].stall = 0;
+	mv_bot[me].kicked = mv_bot[me].was_air = false;
+	mv_bot[me].here_tried = true;
+	mv_bot[me].found = false;
+	mv_bot[me].reach = false;
+	ent->bot.current_node = m->from;
+	ent->bot.next_node = m->to;
+	return true;
+}
+
 // a move under way, or one starting: the bot's next link is one
 qboolean BOTLIB_MoveActive(edict_t *ent)
 {
@@ -589,6 +654,14 @@ qboolean BOTLIB_MoveActive(edict_t *ent)
 	 * 63% against 65) and more plan searches.
 	 */
 	qboolean ahead = false;
+	if (gi.cvar("bot_planhere", "1", 0)->value > 0 && ent->groundentity) {
+		int j = i;
+		for (int k = 0; j < 0 && k + 1 < ent->bot.node_list_count && k + 1 < MAX_NODELIST; k++)
+			if (ent->bot.node_list[k] == ent->bot.next_node)
+				j = mv_find(ent->bot.node_list[k], ent->bot.node_list[k + 1]);
+		if (j >= 0 && mv_here(ent, me, j))
+			return true;
+	}
 	if (i < 0 && gi.cvar("bot_jumpahead", "0", 0)->value > 0 && ent->groundentity) {
 		for (int k = 0; k + 1 < ent->bot.node_list_count && k + 1 < MAX_NODELIST; k++) {
 			if (ent->bot.node_list[k] != ent->bot.next_node)
@@ -653,6 +726,7 @@ qboolean BOTLIB_MoveActive(edict_t *ent)
 	mv_bot[me].stall = 0;
 	mv_plan[me].on = mv_plan[me].tried = mv_plan[me].stage1 = false;
 	mv_bot[me].kicked = mv_bot[me].was_air = false;
+	mv_bot[me].here_tried = false;
 
 	mv_bot[me].found = false;
 	mv_bot[me].reach = false;
@@ -1183,6 +1257,12 @@ static qboolean mv_plan_make(edict_t *ent, int me, const bot_move_t *m, const ve
 	qboolean found;
 	if (!box) {
 		found = mv_search(&pm, 0, m->a, d, m->b, -48, 36, 0, m->a[2], true, mv_plan[me].c, mv_plan[me].o, &n, 8000, &dg);
+	} else if (box == 3) {
+		// from where it is: the run straight at the takeoff, not along the
+		// players' line through it, and the flight steered at the landing
+		vec3_t d1 = { m->a[0] - ent->s.origin[0], m->a[1] - ent->s.origin[1], 0 };
+		VectorNormalize(d1);
+		found = mv_search(&pm, 0, m->a, d1, m->b, -48, 36, 0, m->a[2], true, mv_plan[me].c, mv_plan[me].o, &n, (int)gi.cvar("bot_planhere_budget", "5000", 0)->value, &dg);
 	} else if (box == 2) {
 		// up onto it alone, stopping there: the move's jump is planned
 		// again from standing on it (both at once ran out of the budget
