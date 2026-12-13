@@ -3096,6 +3096,7 @@ static qboolean op_play_on(edict_t *self, int me, const op_run_t *r, int t)
 
 static void op_let_go(edict_t *self, int me, const char *why);
 // FLWHY temporary: why a bot is on no piece this frame, and what set its wait
+static struct { int run, t0; } climb_tried[MAX_CLIENTS + 1];
 static byte fl_why[MAX_CLIENTS + 1], fl_wait[MAX_CLIENTS + 1], fl_goal[MAX_CLIENTS + 1];
 int BOTLIB_FlowWhy(int me) { return fl_why[me]; }
 int BOTLIB_FlowGoal(int me) { return fl_goal[me]; }
@@ -3813,7 +3814,7 @@ static int ledge_piece(edict_t *self, const vec3_t land)
 					vec3_t a0;
 					op_origin(&r->f[0], a0);
 					float d = Distance(a0, self->s.origin) + 64 * random();
-					if (gi.cvar("bot_climbcare", "1", 0)->value > 0) {
+					if (gi.cvar("bot_climbcare", "4", 0)->value > 0) {
 						// his run-up is the bot's to make: none he began faster
 						// than the bot can be there (it came to his takeoff at
 						// 167 u/s to his 357), and rather a long one
@@ -5079,13 +5080,13 @@ static qboolean op_active(edict_t *self, int me)
 	// onto his frames in the air again and again - the bot hung at the
 	// ledge's face at 20 u/s, "following" a jump it had already missed.
 	// Before the climb the rule below, on the ground; after it none)
-	float carev = gi.cvar("bot_climbcare", "1", 0)->value;
+	float carev = gi.cvar("bot_climbcare", "4", 0)->value;
 	qboolean care = carev > 0;
 	if (care && r->climb_t >= 0 && t >= r->climb_t - 15 && t <= r->climb_t + 25)
 		behind = false;
 	// 3: his run-up, then the jump planned - the climb handed to the nav
 	// graph before his takeoff, not after his jump has failed
-	if (carev >= 3 && r->climb_t >= 0 && t >= r->climb_t - 4 && t <= r->climb_t && self->groundentity) {
+	if (carev >= 3 && carev < 4 && r->climb_t >= 0 && t >= r->climb_t - 4 && t <= r->climb_t && self->groundentity) {
 		int j = r->climb_t + 1;
 		while (j < r->n && !(r->f[j].flags & OPF_GROUND))
 			j++;
@@ -5094,6 +5095,30 @@ static qboolean op_active(edict_t *self, int me)
 			op_let_go(self, me, "handoff");
 			op_climb_handoff(self, me, r, t);
 			return false;
+		}
+	}
+	// 4: his run-up, then the learned jump planned from where the bot
+	// stands (BOTLIB_MoveStartAt) - one search a piece; none found, his keys
+	if (carev >= 4 && r->climb_t >= 0 && t >= r->climb_t - 6 && t <= r->climb_t + 1 && self->groundentity &&
+		!(climb_tried[me].run == op_bot[me].run && climb_tried[me].t0 == op_bot[me].t0)) {
+		int j = r->climb_t + 1;
+		while (j < r->n && !(r->f[j].flags & OPF_GROUND))
+			j++;
+		if (j < r->n) {
+			vec3_t land, take, sh;
+			qboolean tried;
+			op_origin(&r->f[j], land);
+			op_origin(&r->f[r->climb_t], take);
+			op_shift(self, me, r->climb_t, sh);
+			VectorAdd(take, sh, take);
+			if (BOTLIB_MoveStartAt(self, take, land, &tried)) {
+				op_let_go(self, me, "planned");
+				return false;
+			}
+			if (tried) {
+				climb_tried[me].run = op_bot[me].run;
+				climb_tried[me].t0 = op_bot[me].t0;
+			}
 		}
 	}
 	// 2: at his takeoff where he took off - a body behind him is a jump
@@ -5697,7 +5722,7 @@ void BOTLIB_OpeningRun(edict_t *self, bot_input_t *bi, usercmd_t *ucmd)
 			ucmd->upmove = SPEED_RUN;   // he was up in a hop already: catch it
 		else if (!(ft->flags & OPF_GROUND) && !(fk->flags & OPF_GROUND) && v[0] * v[0] + v[1] * v[1] > 320 * 320 &&
 			gi.cvar("bot_hopland", "1", 0)->value > 0 &&
-			!(r->climb_t >= 0 && t >= r->climb_t - 12 && t <= r->climb_t && gi.cvar("bot_climbcare", "1", 0)->value > 0)) {
+			!(r->climb_t >= 0 && t >= r->climb_t - 12 && t <= r->climb_t && gi.cvar("bot_climbcare", "4", 0)->value > 0)) {
 			// (not in the second before his climb: a hop of its own there had
 			// the bot in the air at his takeoff, 30% of the climbs it failed)
 			/*

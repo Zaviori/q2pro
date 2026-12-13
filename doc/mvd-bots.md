@@ -560,6 +560,21 @@ whose takeoff and landing are his (by place, not by the path's nodes),
 planned from where the bot stands - variant 3 went by the nav path and
 its approach, and lost more than it made.
 
+**The planned jump from his run-up** (`bot_climbcare` 4, the default now;
+`BOTLIB_MoveStartAt`): in the six frames to his takeoff, on the ground,
+the learned jump whose takeoff and landing are his (within 96 of each)
+is planned from where the bot stands - on its line within 28, 150 u/s
+along it, or 40-260 from a takeoff up on a box - and a plan found is
+the move, in flight, the piece let go "planned"; one search a piece.
+3 x 480 s against 1: 71 searches, 61 found; of 58 such jumps ended 46
+made (79%, the path's way makes 65% of its double jumps), a median 1.3 s
+in the move (2.0 made and 3.3 failed by the path). The plan that only
+puts the bot up on the box was 0 of 8 and is not tried from here. It
+reaches few of the ledge pieces yet - 23 of 113 went "planned" (36 let
+go for a man in sight, 16 on the walk to their start): lost after the
+takeoff 13 of 113 against 18 of 99, at the ledge's height within 8 s
+90 of 211 against 78 of 191, the match the same. Not deployed.
+
 Temporary lines added: FLNONE, LEDGEPIECE, HOPLAND, OPSYNC, AHEAD, the
 OPF line's `dz along lat pspeed`, the POS line's three last fields
 (why no piece, the bot library's state, the goal's kind).

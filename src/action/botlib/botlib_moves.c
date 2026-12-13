@@ -463,6 +463,82 @@ static void mv_end(int me)
 	mv_bot[me].phase = MV_IDLE;
 }
 
+static qboolean mv_plan_make(edict_t *ent, int me, const bot_move_t *m, const vec3_t d, int box);
+
+/*
+ * A learned jump started by place, from a run-up the bot is already on:
+ * the move whose takeoff and landing are these (a piece of the players'
+ * at its climb - his second jump, up off a box or the ledge's edge while
+ * still rising, is not made by his keys replayed a body off his line: 55
+ * of 98 failed climbs flew into the ledge's face a median 32 units under
+ * him), planned from where the bot stands and at the speed it has. No
+ * path to the takeoff's node, no approach, no backing up: a plan found
+ * is the move, in flight; none found, false, and nothing is changed.
+ * *tried: a search was run (each is the whole budget when it fails).
+ */
+qboolean BOTLIB_MoveStartAt(edict_t *ent, const vec3_t takeoff, const vec3_t land, qboolean *tried)
+{
+	int me = ent - g_edicts, best = -1;
+	float bd = 1e9f;
+
+	*tried = false;
+	if (me < 1 || me > MAX_CLIENTS || !mv.count || mv_bot[me].move >= 0 || mv_plan[me].on || !ent->groundentity ||
+		ent->client->leg_damage || ent->client->ps.pmove.pm_type != PM_NORMAL || lights_camera_action || !BOTLIB_RealKeys(ent))
+		return false;
+	for (int i = 0; i < mv.count; i++) {
+		const bot_move_t *m = &mv.moves[i];
+		if (m->kind != BOT_MOVE_JUMP || fabsf(m->b[2] - land[2]) > 40 || mv_dist_xy(m->b, land) > 96 || mv_dist_xy(m->a, takeoff) > 96 ||
+			fabsf(m->a[2] - takeoff[2]) > 64 || mv_find(m->from, m->to) != i || (mv.diff && mv.diff[i] > BOTLIB_PathSkillCap(ent)))
+			continue;
+		float d = mv_dist_xy(m->a, takeoff) + mv_dist_xy(m->b, land);
+		if (d < bd) {
+			bd = d;
+			best = i;
+		}
+	}
+	if (best < 0)
+		return false;
+	const bot_move_t *m = &mv.moves[best];
+	vec3_t d = { m->b[0] - m->a[0], m->b[1] - m->a[1], 0 }, rel;
+	VectorNormalize(d);
+	VectorSubtract(ent->s.origin, m->a, rel);
+	float along = rel[0] * d[0] + rel[1] * d[1], lat = fabsf(rel[0] * d[1] - rel[1] * d[0]);
+	float v_along = ent->velocity[0] * d[0] + ent->velocity[1] * d[1];
+	int box;
+	if (m->a[2] - ent->s.origin[2] > 24) {
+		// the takeoff up on a box: the two jumps planned as one
+		if (mv_dist_xy(ent->s.origin, m->a) < 40 || mv_dist_xy(ent->s.origin, m->a) > 260)
+			return false;
+		box = 1;
+	} else {
+		if (fabsf(m->a[2] - ent->s.origin[2]) > 24 || lat >= MV_TAKEOFF_LAT || v_along < 150 || along > 24 || along <= -(v_along / HZ) - 60)
+			return false;
+		box = 0;
+	}
+	*tried = true;
+	qboolean found = mv_plan_make(ent, me, m, d, box);
+	// (not the plan that only puts it up on the box, the jump planned again
+	// from there: 0 of 8 so begun were made)
+	if (getenv("DN_POS"))   // STARTAT temporary
+		gi.dprintf("STARTAT %d c%d move %d box %d found %d along %.0f lat %.0f v %.0f\n", (int)level.framenum, me, best, box, found, along, lat, v_along);
+	if (!found)
+		return false;
+	mv_bot[me].move = best;
+	mv_bot[me].phase = MV_FLIGHT;
+	mv_bot[me].started = level.framenum;
+	mv_bot[me].tries = 0;
+	mv_bot[me].via = mv_bot[me].launched = false;
+	mv_bot[me].kick_at = 0;
+	mv_bot[me].air = 0;
+	mv_bot[me].hop = mv_bot[me].final = false;
+	mv_bot[me].stall = 0;
+	mv_plan[me].tried = true;
+	mv_plan[me].stage1 = box == 2;
+	mv_bot[me].kicked = mv_bot[me].was_air = false;
+	mv_bot[me].found = mv_bot[me].reach = false;
+	return true;
+}
+
 // a move under way, or one starting: the bot's next link is one
 qboolean BOTLIB_MoveActive(edict_t *ent)
 {

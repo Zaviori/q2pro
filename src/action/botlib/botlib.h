@@ -497,6 +497,7 @@ qboolean BOTLIB_RealKeys(edict_t *self);       // botlib_opening.c: the enemy's 
 void BOTLIB_CrouchField(edict_t *self, usercmd_t *ucmd);
 float BOTLIB_BestPush(const vec3_t v, const vec3_t vd, qboolean ground, vec3_t wish);
 void BOTLIB_OpeningSubstep(edict_t *self, usercmd_t *ucmd);
+qboolean BOTLIB_MoveStartAt(edict_t *ent, const vec3_t takeoff, const vec3_t land, qboolean *tried);
 qboolean BOTLIB_MoveBusy(edict_t *ent);
 qboolean BOTLIB_MoveViewFree(edict_t *ent);
 qboolean BOTLIB_MoveYield(edict_t *ent);
