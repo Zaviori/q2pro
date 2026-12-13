@@ -799,6 +799,73 @@ static void dodge_tick(edict_t *self, int me)
 }
 
 /*
+ * A sniper's peek. Of the players' 19554 sniper shots in 64 gangsta
+ * demos 22% were a step out and back: 127 units sideways at the median,
+ * the shot 0.9 s after leaving cover, half way back 0.4 s after it - and
+ * 42% were fired passing through, 0.6% standing where they stood. After a
+ * shot of its own at a man 300 or more off a bot with the rifle, with the
+ * chance "bot_sniperpeek" (0.5), takes cover from him for the bolt's
+ * time (the dodge: the nearest node out of his sight, or sideways off
+ * his line) and then comes back out to where it fired from, its view on
+ * where he was, for up to 2.5 s - seen again, that is the next shot
+ * (the flick, botlib_ai.c) and the next step back; not seen within a
+ * moment of being there, it goes its way. Otherwise it plays on: the
+ * shot passing through.
+ */
+static struct {
+	int     ws;             // its weapon's state last think
+	qboolean out;           // coming back out
+	int     from, until, there_at;
+	vec3_t  spot, at;       // where it fired from, where he was
+	int     him;
+} peek[MAX_CLIENTS + 1];
+
+static qboolean peek_on(edict_t *self)
+{
+	int me = self - g_edicts;
+	return me >= 1 && me <= MAX_CLIENTS && peek[me].out && level.framenum >= peek[me].from && level.framenum < peek[me].until &&
+		peek[me].until - level.framenum < 6 * HZ;
+}
+
+static void peek_tick(edict_t *self, int me)
+{
+	int ws = self->client->weaponstate, was = peek[me].ws;
+	peek[me].ws = ws;
+	if (!self->client->weapon || self->client->weapon->typeNum != SNIPER_NUM) {
+		peek[me].out = false;
+		return;
+	}
+	edict_t *e = self->enemy;
+	if (ws == WEAPON_FIRING && was != WEAPON_FIRING && e && e->inuse && e->client && IS_ALIVE(e) && !OnSameTeam(self, e)) {
+		float p = gi.cvar("bot_sniperpeek", "0.5", 0)->value;
+		peek[me].out = false;
+		if (p <= 0 || random() >= p || Distance(self->s.origin, e->s.origin) < 300 || !self->groundentity)
+			return;
+		dodge_start(self, me, e);
+		dodge[me].from = level.framenum + 1;
+		dodge[me].until = dodge[me].from + (int)((0.7f + 0.4f * random()) * HZ);
+		VectorCopy(self->s.origin, peek[me].spot);
+		VectorCopy(e->s.origin, peek[me].at);
+		peek[me].him = e - g_edicts;
+		peek[me].from = dodge[me].until;
+		peek[me].until = peek[me].from + 5 * HZ / 2;
+		peek[me].there_at = 0;
+		peek[me].out = true;
+		if (getenv("DN_SEE"))   // PEEK temporary
+			gi.dprintf("PEEK %d c%d c%d cover %d dist %.0f\n", (int)level.framenum, me, peek[me].him, dodge[me].has_cover, Distance(self->s.origin, e->s.origin));
+		return;
+	}
+	if (peek[me].out && level.framenum >= peek[me].from) {
+		edict_t *h = g_edicts + peek[me].him;
+		if (level.framenum >= peek[me].until || !h->inuse || !h->client || !IS_ALIVE(h)) {
+			if (getenv("DN_SEE"))   // PEEK temporary
+				gi.dprintf("PEEKEND %d c%d %s there %d\n", (int)level.framenum, me, level.framenum >= peek[me].until ? "time" : "dead", peek[me].there_at != 0);
+			peek[me].out = false;
+		}
+	}
+}
+
+/*
  * A sniper rifle far off is no fight for anything but another: past
  * "bot_snipershy_range" (800) a bot without one does not take the man
  * with it on ("bot_snipershy", 1) - it gets out of his sight and goes
@@ -1019,6 +1086,51 @@ qboolean BOTLIB_DodgeRun(edict_t *self, bot_input_t *bi, usercmd_t *ucmd)
 	return fg_cover_run(self, me, bi->viewangles[YAW], ucmd);
 }
 
+// a sniper back out to where it fired from, its view on where he was
+qboolean BOTLIB_PeekRun(edict_t *self, bot_input_t *bi, usercmd_t *ucmd)
+{
+	int me = self - g_edicts;
+	if (!peek_on(self) || self->bot.see_enemies || self->waterlevel > 1 || self->client->leg_damage || self->solid == SOLID_NOT)
+		return false;
+	vec3_t eye = { self->s.origin[0], self->s.origin[1], self->s.origin[2] + self->viewheight }, d, ang, to;
+	VectorSubtract(peek[me].at, eye, d);
+	d[2] += 8;
+	vectoangles(d, ang);
+	if (ang[PITCH] > 180)
+		ang[PITCH] -= 360;
+	bi->viewangles[YAW] = ang[YAW];
+	bi->viewangles[PITCH] = ang[PITCH];
+	ucmd->angles[YAW] = ANGLE2SHORT(ang[YAW]);
+	ucmd->angles[PITCH] = ANGLE2SHORT(ang[PITCH]);
+	ucmd->upmove = 0;
+	VectorSubtract(peek[me].spot, self->s.origin, to);
+	to[2] = 0;
+	if (VectorNormalize(to) < 20) {
+		// there, and he is not: a moment's look, then its way
+		if (!peek[me].there_at)
+			peek[me].there_at = level.framenum;
+		if (level.framenum - peek[me].there_at > 6 + rand() % 5) {
+			if (getenv("DN_SEE"))   // PEEK temporary
+				gi.dprintf("PEEKEND %d c%d gone\n", (int)level.framenum, me);
+			peek[me].out = false;
+		}
+		ucmd->forwardmove = ucmd->sidemove = 0;
+		return true;
+	}
+	if (!fg_rush_floor(self, to)) {
+		peek[me].out = false;
+		return false;
+	}
+	vec3_t vd, v = { self->velocity[0], self->velocity[1], 0 }, wish;
+	VectorScale(to, 300, vd);
+	float keys = BOTLIB_BestPush(v, vd, self->groundentity != NULL, wish);
+	vec3_t angles = { 0, ang[YAW], 0 }, forward, right;
+	AngleVectors(angles, forward, right, NULL);
+	ucmd->forwardmove = keys * DotProduct(wish, forward);
+	ucmd->sidemove = keys * DotProduct(wish, right);
+	return true;
+}
+
 qboolean BOTLIB_FightRun(edict_t *self, bot_input_t *bi, usercmd_t *ucmd)
 {
 	static cvar_t *bot_fightmoves;
@@ -1126,12 +1238,16 @@ void BOTLIB_FightDone(edict_t *self)
  */
 #define LF_HASH         (1 << 19)
 #define LF_STILL        8
+#define LF_BINS         16
+#define LF_BIN_DEG      (360.0f / LF_BINS)
 
 typedef struct {
 	long long key;          // -1 free
 	float   v[3];
 	int     n;
 	int     crouched;       // of the n, frames he was crouched
+	unsigned short bin[LF_BINS];    // the views by yaw, LF_BIN_DEG wide
+	signed char pit[LF_BINS];       // and their mean pitch
 } lf_cell_t;
 
 static lf_cell_t *lf;
@@ -1170,8 +1286,10 @@ static void LF_Build(void)
 {
 	if (!lf && !(lf = malloc(sizeof(*lf) * LF_HASH)))
 		return;
+	memset(lf, 0, sizeof(*lf) * LF_HASH);
 	for (int i = 0; i < LF_HASH; i++)
 		lf[i].key = -1;
+	float *psum = calloc((size_t)LF_HASH * LF_BINS, sizeof(float));
 	int frames = 0;
 	for (int r = 0; r < op.count; r++) {
 		const op_run_t *run = &op.runs[r];
@@ -1196,15 +1314,34 @@ static void LF_Build(void)
 				c->crouched += (a->flags & OPF_CROUCH) != 0;
 				VectorAdd(c->v, fwd, c->v);
 				c->n++;
+				int b = (int)floorf(anglemod(ang[YAW]) / LF_BIN_DEG + 0.5f) & (LF_BINS - 1);
+				if (c->bin[b] < 65535) {
+					c->bin[b]++;
+					if (psum)
+						psum[(size_t)(c - lf) * LF_BINS + b] += ang[PITCH] > 180 ? ang[PITCH] - 360 : ang[PITCH];
+				}
 				if (!side)
 					frames++;
 			}
 		}
 	}
-	int used = 0;
-	for (int i = 0; i < LF_HASH; i++)
-		used += lf[i].key != -1;
-	gi.dprintf("bot look field: %d frames of the players' views, %d places, %d enemy spawns told apart\n", frames, used, op.nsides);
+	int used = 0, busy = 0, split = 0;
+	for (int i = 0; i < LF_HASH; i++) {
+		if (lf[i].key == -1)
+			continue;
+		used++;
+		for (int b = 0; b < LF_BINS; b++)
+			if (lf[i].bin[b] && psum)
+				lf[i].pit[b] = (signed char)Q_clipf(psum[(size_t)i * LF_BINS + b] / lf[i].bin[b], -89, 89);
+		// places the players' views do not agree in: their mean points
+		// at none of them
+		if (lf[i].n >= 20) {
+			busy++;
+			split += VectorLength(lf[i].v) < 0.7f * lf[i].n;
+		}
+	}
+	free(psum);
+	gi.dprintf("bot look field: %d frames of the players' views, %d places, %d enemy spawns told apart; of %d places with 20 views or more, %d looked more ways than one\n", frames, used, op.nsides, busy, split);
 }
 
 // the players' view here, moving this way, in the rounds the enemy came
@@ -1239,10 +1376,124 @@ static qboolean lf_view(const vec3_t o, int oct, int side, vec3_t ang)
 static struct {
 	int     at;             // the frame the view was last set, +1
 	float   yaw, pitch;
+	float   mode_yaw;       // the way of the players' it has taken to look
+	int     mode_until;     // and till when
+	int     mode_seen;      // the frame it last looked that way
 	int     crouch_until;   // crouched (or not) till this frame, as decided
 	qboolean crouch;
 	qboolean turning;       // on its way to the players' view; else held
 } lf_bot[MAX_CLIENTS + 1];
+
+/*
+ * The players' views here as they were, not their mean: from a spot with
+ * a door to the left and a window to the right the mean is the wall
+ * between (bot_lookmodes 1). The views of the place and its neighbours
+ * by yaw, the peaks among them (a sixth of the views or more within a
+ * bin either side); the bot takes one - by its share, and sooner one
+ * toward a `bias` yaw (the enemy's way in, a man known of: weights bw) -
+ * and keeps to it for 2-5 s (1.5-3 on the move) while the place it has
+ * come to still has a peak that way, as a player holds a view and then
+ * checks the other. *toward: the peak taken is within 45 degrees of
+ * that bias.
+ */
+static qboolean lf_gather(const vec3_t o, int oct, int side, float *h, float *ps)
+{
+	float total = 0;
+	memset(h, 0, sizeof(float) * LF_BINS);
+	memset(ps, 0, sizeof(float) * LF_BINS);
+	for (int dx = -1; dx <= 1; dx++)
+		for (int dy = -1; dy <= 1; dy++) {
+			vec3_t p = { o[0] + dx * FL_CELL, o[1] + dy * FL_CELL, o[2] };
+			lf_cell_t *c = lf_find(lf_key(p, oct, side + 1), false);
+			if (!c || !c->n)
+				continue;
+			float w = (dx || dy) ? 1 : 3;
+			for (int b = 0; b < LF_BINS; b++) {
+				h[b] += w * c->bin[b];
+				ps[b] += w * c->bin[b] * c->pit[b];
+				total += w * c->bin[b];
+			}
+		}
+	return total >= 9;      // (three views in the place itself)
+}
+
+static qboolean lf_pick(int me, const vec3_t o, int oct, int side, const float *bias, const float *bw, int nbias, vec3_t ang, qboolean *toward)
+{
+	float h[LF_BINS], ps[LF_BINS];
+	if (!(side >= 0 && lf_gather(o, oct, side, h, ps)) && !lf_gather(o, oct, -1, h, ps))
+		return false;
+	float total = 0;
+	for (int b = 0; b < LF_BINS; b++)
+		total += h[b];
+	struct { float yaw, pitch, w; } pk[LF_BINS];
+	int np = 0, top = 0;
+	for (int b = 0; b < LF_BINS; b++) {
+		int l = (b + LF_BINS - 1) % LF_BINS, r = (b + 1) % LF_BINS;
+		if (h[b] > h[top])
+			top = b;
+		float m = h[l] + h[b] + h[r];
+		if (h[b] <= 0 || h[b] < h[l] || h[b] <= h[r] || m < total / 6)
+			continue;
+		pk[np].yaw = anglemod((b + (h[r] - h[l]) / m) * LF_BIN_DEG);
+		pk[np].pitch = (ps[l] + ps[b] + ps[r]) / m;
+		pk[np++].w = m;
+	}
+	if (!np) {      // spread all round: the most looked way
+		pk[0].yaw = top * LF_BIN_DEG;
+		pk[0].pitch = h[top] > 0 ? ps[top] / h[top] : 0;
+		pk[np++].w = 1;
+	}
+	int pick = -1;
+	if (lf_bot[me].mode_until > level.framenum && lf_bot[me].mode_seen >= level.framenum - HZ && lf_bot[me].mode_seen <= level.framenum)
+		for (int k = 0; k < np; k++)
+			if (fabsf(anglemod(pk[k].yaw - lf_bot[me].mode_yaw + 180) - 180) < 35 &&
+				(pick < 0 || pk[k].w > pk[pick].w))
+				pick = k;
+	if (pick < 0) {
+		float w[LF_BINS], sum = 0;
+		for (int k = 0; k < np; k++) {
+			// on the move mostly the way most of them looked
+			w[k] = oct == LF_STILL ? pk[k].w : pk[k].w * pk[k].w / total;
+			for (int j = 0; j < nbias; j++)
+				if (fabsf(anglemod(pk[k].yaw - bias[j] + 180) - 180) < 45)
+					w[k] *= 1 + 6 * bw[j];
+			sum += w[k];
+		}
+		float roll = random() * sum;
+		for (pick = 0; pick < np - 1 && roll >= w[pick]; pick++)
+			roll -= w[pick];
+		lf_bot[me].mode_until = level.framenum + (int)((oct == LF_STILL ? 2 + 3 * random() : 1.5f + 1.5f * random()) * HZ);
+		if (getenv("DN_OP"))    // LOOKMODE temporary
+			gi.dprintf("LOOKMODE %d c%d peaks %d took %.0f (%.0f%%) still %d\n", (int)level.framenum, me, np, pk[pick].yaw, 100 * pk[pick].w / total, oct == LF_STILL);
+	}
+	lf_bot[me].mode_yaw = pk[pick].yaw;
+	lf_bot[me].mode_seen = level.framenum;
+	VectorSet(ang, pk[pick].pitch, pk[pick].yaw, 0);
+	for (int j = 0; j < nbias; j++)
+		toward[j] = fabsf(anglemod(pk[pick].yaw - bias[j] + 180) - 180) < 45;
+	return true;
+}
+
+static int op_side_now(edict_t *self);
+// where the players looked from here moving as it moves, for a view that
+// is not the look field's own (a jump's run-up and flight): false with
+// none known, or a wall within 100 units that way
+qboolean BOTLIB_FieldLook(edict_t *self, float *yaw, float *pitch)
+{
+	int me = self - g_edicts;
+	vec3_t ang, fwd, end, eye = { self->s.origin[0], self->s.origin[1], self->s.origin[2] + self->viewheight };
+	qboolean toward[2];
+	if (me < 1 || me > MAX_CLIENTS || !lf || gi.cvar("bot_lookmodes", "1", 0)->value <= 0 ||
+		!lf_pick(me, self->s.origin, lf_oct(self->velocity[0], self->velocity[1]), op_side_now(self), NULL, NULL, 0, ang, toward))
+		return false;
+	AngleVectors(ang, fwd, NULL, NULL);
+	VectorMA(eye, 100, fwd, end);
+	if (gi.trace(eye, NULL, NULL, end, self, MASK_SOLID).fraction < 1)
+		return false;
+	*yaw = ang[YAW];
+	*pitch = ang[PITCH];
+	return true;
+}
 
 // how often the players were crouched here, moving this way
 static float lf_crouch_rate(const vec3_t o, int oct)
@@ -1655,6 +1906,7 @@ void BOTLIB_KnowUpdate(edict_t *self)
 		return;
 	if (me <= MAX_CLIENTS)
 		dodge_tick(self, me);
+		peek_tick(self, me);
 	vec3_t eyes = { self->s.origin[0], self->s.origin[1], self->s.origin[2] + self->viewheight };
 	for (int c = 1; c <= game.maxclients && c <= KM_MAX; c++) {
 		edict_t *e = g_edicts + c;
@@ -2059,19 +2311,45 @@ void BOTLIB_LookField(edict_t *self, bot_input_t *bi, usercmd_t *ucmd)
 	if (!heard)
 		heard = op_heard(self, ang);
 	if (!heard) {
-		qboolean field = lf_view(self->s.origin, lf_oct(self->velocity[0], self->velocity[1]), op_side_now(self), ang);
 		qboolean way = tv_view(self, threat, &tw);
-		if (field && way)
-			tv_mix(ang, threat, tw);
-		else if (way)
-			VectorCopy(threat, ang);
 		vec3_t known;
-		float kw;
-		if (km_look(self, known, &kw)) {
-			if (field || way)
-				tv_mix(ang, known, kw);
-			else
+		float kw = 0;
+		qboolean know = km_look(self, known, &kw);
+		qboolean field, toward[2] = { false, false };
+		if (gi.cvar("bot_lookmodes", "1", 0)->value > 0) {
+			// one of the ways the players looked from here - sooner the
+			// one toward the enemy's way in or a man known of, and then
+			// that is the view: mixed with his direction it was neither
+			float bias[2], bw[2];
+			int nb = 0, iway = -1, iknow = -1;
+			if (way) {
+				iway = nb;
+				bias[nb] = threat[YAW];
+				bw[nb++] = tw;
+			}
+			if (know) {
+				iknow = nb;
+				bias[nb] = known[YAW];
+				bw[nb++] = kw;
+			}
+			qboolean tw2[2] = { false, false };
+			field = lf_pick(me, self->s.origin, lf_oct(self->velocity[0], self->velocity[1]), op_side_now(self), bias, bw, nb, ang, tw2);
+			if (field && iway >= 0)
+				toward[0] = tw2[iway];
+			if (field && iknow >= 0)
+				toward[1] = tw2[iknow];
+		} else
+			field = lf_view(self->s.origin, lf_oct(self->velocity[0], self->velocity[1]), op_side_now(self), ang);
+		if (field && way) {
+			if (!toward[0])
+				tv_mix(ang, threat, tw);
+		} else if (way)
+			VectorCopy(threat, ang);
+		if (know) {
+			if (!field && !way)
 				VectorCopy(known, ang);
+			else if (!toward[1])
+				tv_mix(ang, known, kw);
 		} else if (!field && !way)
 			return;
 	}
@@ -2749,7 +3027,7 @@ static qboolean op_play_on(edict_t *self, int me, const op_run_t *r, int t)
 		// round's opening runs on, it is moving
 		if (op_bot[me].plan_n && shy_of(self))
 			return true;        // on its way round to a sniper: not stopped for his shots
-		if (self->groundentity && (hurt_by_unseen(self) || (op_bot[me].run >= op.nopen && dodge_on(self))))
+		if (self->groundentity && (hurt_by_unseen(self) || (op_bot[me].run >= op.nopen && (dodge_on(self) || peek_on(self)))))
 			return false;
 		return true;
 	}
@@ -4587,7 +4865,7 @@ static qboolean op_active(edict_t *self, int me)
 	if (op_bot[me].run < 0) {
 		if (lights_camera_action > 0)
 			op_choose(self, me);
-		else if (hurt_by_unseen(self) || dodge_on(self))
+		else if (hurt_by_unseen(self) || dodge_on(self) || peek_on(self))
 			return false;       // its own feet and view for the moment
 		else if (shy_try(self, me))
 			return true;

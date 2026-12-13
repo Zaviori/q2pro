@@ -18,7 +18,8 @@ import math
 import random
 import sys
 
-S = "/tmp/claude-1000/s/246103526612/scratchpad/navrun"
+import os
+S = os.environ.get("S", "/home/antti/q2pro-bots-scratch")
 
 
 def load(path, tag=""):
@@ -37,8 +38,12 @@ def angd(a, b):
     return d if d <= 180 else 360 - d
 
 
-MEASURES = ["place", "place by time", "round pace", "jump height", "speed", "vertical", "stops", "turn", "pitch", "move vs look", "path bend", "crouch",
-            "fight feet", "fight crouch", "fight turn"]
+MEASURES = ["place", "place by time", "round pace", "jump height", "speed", "speed by place", "vertical", "stops", "turn", "pitch",
+            "look by place", "look by place+way", "move vs look", "path bend", "crouch", "fight feet", "fight crouch", "fight turn"]
+# per place: the measure within each place the bots were in, weighted by
+# their share of it - how they move and look where they are, whatever
+# they make of the map ("place" is that)
+BY_PLACE = {"speed by place", "look by place", "look by place+way"}
 
 
 def features(trails):
@@ -73,6 +78,14 @@ def features(trails):
             out["place by time"][(tb, int(b[1] // 192), int(b[2] // 192), int(b[3] // 96))] += 1
             out["round pace"][min(age // 50, 12)] += 1
             out["speed"][min(int(sp // 25), 24)] += 1
+            cell = (int(b[1] // 96), int(b[2] // 96), int(b[3] // 64))
+            out["speed by place"][(cell, min(int(sp // 75), 8))] += 1
+            # where they look from a place: the yaw in 16ths, and with the
+            # way they are moving through it (8 headings, or stood)
+            yb = int((b[5] % 360) / 22.5 + 0.5) & 15
+            out["look by place"][(cell, yb)] += 1
+            way = 8 if sp < 50 else int(math.floor(math.atan2(vy, vx) / (math.pi / 4) + 8.5)) & 7
+            out["look by place+way"][((cell, way), yb)] += 1
             out["vertical"][max(-8, min(8, int(round(vz / 100))))] += 1
             turn = angd(b[5], a[5])
             out["turn"][min(int(turn // 3), 30)] += 1
@@ -113,6 +126,16 @@ def features(trails):
     return out, n
 
 
+def overlap_by_place(a, b):
+    ta = sum(a.values())
+    ga, gb = collections.defaultdict(collections.Counter), collections.defaultdict(collections.Counter)
+    for (w, k), v in a.items():
+        ga[w][k] += v
+    for (w, k), v in b.items():
+        gb[w][k] += v
+    return sum(sum(aw.values()) / ta * overlap_plain(aw, gb[w]) for w, aw in ga.items() if w in gb) if ta else 0.0
+
+
 def overlap(a, b):
     if a and isinstance(next(iter(a)), tuple) and len(next(iter(a))) == 4:
         # place by time: the place within each time window, weighted by the
@@ -132,6 +155,10 @@ def overlap_plain(a, b):
     if not ta or not tb:
         return 0.0
     return sum(min(a[k] / ta, b[k] / tb) for k in a.keys() & b.keys())
+
+
+def ov(m, a, b):
+    return overlap_by_place(a, b) if m in BY_PLACE else overlap(a, b)
 
 
 def subsample(trails, n_samples, rng):
@@ -177,16 +204,16 @@ def main():
         cf, _ = features(cut)
         hf, _ = features(half_b)
         for m in MEASURES:
-            base[m].append(overlap(cf[m], hf[m]))
+            base[m].append(ov(m, cf[m], hf[m]))
 
     print(f"bots {bn} samples, players {pn}")
     print(f"{'':14} {'stock':>6} {'bots':>6} {'players':>8} {'match':>6}")
     total = []
     for m in MEASURES:
-        b = overlap(bf[m], pf[m])
+        b = ov(m, bf[m], pf[m])
         bb = sum(base[m]) / len(base[m])
         if rf is not None:
-            st = overlap(rf[m], pf[m])
+            st = ov(m, rf[m], pf[m])
             r = max(0.0, min(1.0, (b - st) / (bb - st))) if bb > st else 1.0
             sts = f"{st:6.2f}"
         else:
@@ -194,7 +221,7 @@ def main():
             r = min(1.0, (1 - bb) / (1 - b)) if b < 1 else 1.0
             sts = f"{'':6}"
         total.append(r)
-        print(f"{m:14} {sts} {b:6.2f} {bb:8.2f} {100 * r:5.0f}%")
+        print(f"{m:18} {sts} {b:6.2f} {bb:8.2f} {100 * r:5.0f}%")
     print(f"{'MATCH':14} {'':6} {'':8} {100 * sum(total) / len(total):5.0f}%")
     fb = sum(bf["fight crouch"].values()) / max(bn, 1)
     fp = sum(pf["fight crouch"].values()) / max(pn, 1)

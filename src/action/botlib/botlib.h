@@ -452,6 +452,8 @@ qboolean BOTLIB_RoofHold(edict_t *self);
 void BOTLIB_BurstTick(edict_t *self, bot_input_t *bi, usercmd_t *ucmd);
 qboolean BOTLIB_CoverActive(edict_t *self);
 qboolean BOTLIB_DodgeRun(edict_t *self, bot_input_t *bi, usercmd_t *ucmd);
+qboolean BOTLIB_PeekRun(edict_t *self, bot_input_t *bi, usercmd_t *ucmd);
+qboolean BOTLIB_FieldLook(edict_t *self, float *yaw, float *pitch);
 qboolean BOTLIB_HurtTurn(edict_t *self);
 qboolean BOTLIB_ManWatched(edict_t *self, vec3_t o);
 qboolean BOTLIB_BandageHold(edict_t *self);
@@ -477,6 +479,7 @@ qboolean BOTLIB_FireAB(edict_t *self);   // ABTEST temporary
 float BOTLIB_EnemyAimDz(edict_t *self);
 void BOTLIB_SkillLoadout(edict_t *self);
 void BOTLIB_ChooseLoadout(edict_t *ent);
+void BOTLIB_TeamSnipers(void);
 void BOTLIB_SkillSpread(const float *diff, size_t stride, int n, char *out, size_t size);
 float BOTLIB_PathSkillCap(edict_t *self);
 float BOTLIB_SkillLevel(edict_t *self);

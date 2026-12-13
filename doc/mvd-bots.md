@@ -392,14 +392,85 @@ The drill, 300 s: time-outs 9-15 of 770 to 1-2 of 800, falls back down
 a ladder 0 against 3, openings' climbs 9 of 9 against 2 of 8; spins, backs
 and falls as they were.
 
+## 13 Dec 2026: one sniper a team, the sniper's shot, views, plan cost
+
+Checked first: the server demo of 13:19-13:27 UTC (a player in it) has no
+bot stopped a second at a ladder (5 climbs; the demo before had the 5.3 s
+hang). Then, all local, gangsta, skill 10:
+
+- **Slow frames on the server** (75 over 15 ms in those 8 minutes, worst
+  63) are mostly the jump planner: a search that fails runs its whole
+  budget, 8000 steps of the player movement, and ran again every frame of
+  the run-up - found one time in 22. A failed plan is now the run-up's one
+  try (`bot_planretry` 1: as before). 3 x 420 s each way: frames with 4000
+  steps or more 78 a game to 58, two such on end 26 to 5, jumps made the
+  same. The box takeoffs' double search (up to 13000) is still there.
+- **One sniper a team** (`BOTLIB_TeamSnipers`, at LIGHTS before the spawn;
+  `bot_teamsniper` 1, `bot_teamsniper_min` 4): players and bots counted;
+  none - a bot takes the rifle and keeps it; more than one - bots give
+  theirs up, never a player's. The openings' roles do not know of the
+  players yet (`op_role_pick` counts bots only).
+- **The sniper's shot** (`bot_sniperflick` 1, botlib_ai.c): the scoped rifle
+  has no spread at any speed and players fire it moving (19554 shots in 64
+  demos: 42% passing through, 22% out and back by a median 127 units, 0.6%
+  stood; 14.2 shots a minute carried, 24% of them a kill). The bots moved
+  as much and fired 2.3 a minute: their aim wanders 2-6 degrees round a
+  man, inside the rifle's gate (14 units of his chest) in 3.8% of the
+  frames with one in sight, an M4's 61%. Now the view goes on to a man in
+  clear sight a moment, within 12 degrees, and fires that frame, off by
+  `bot_sniperflick_err` (30) less `_step` (2) a skill point, in units at
+  him, more for his speed and its own. With err 34: 6.0 shots a minute,
+  12% kills (as many kills as before from 2.4 times the shots); 30 was
+  set after and read 20% in games not made for it - measure it.
+- **The sniper's peek** (`bot_sniperpeek` 0.5): after its own shot at a man
+  300 and more off, cover for the bolt's time (the dodge), then back out
+  to where it fired from with the view on where he was, 2.5 s at most.
+  17% of the bots' sniper shots are out-and-back now (none before).
+- **The look field's ways** (`bot_lookmodes` 1): each place keeps the
+  players' views as 16 yaw bins, not their mean - 6307 of 23182 busy
+  places look more ways than one - and a bot takes one peak, sooner the
+  one toward the enemy's way in or a man known of, for 2-5 s. No gain
+  measured (look by place 0.58 against 0.56, single games overlapping):
+  the look field has the view a fifth of the time and was no worse than a
+  player at walls already.
+- **The view over a jump** (`bot_jumpfield` 1): at the landing was at the
+  box's side. Running at the takeoff or in the air it is the look field's
+  way from there (not into a wall), else up at where it will stand. The
+  moves' frames with a wall within 100 units of the eye: 24.5% to 15.2%,
+  all frames 13.0% to 10.4% (a player's 9.6% in the server demos); look by
+  place 0.55 to 0.58, with the way moved 0.37 to 0.41, pitch 0.71 to 0.76.
+- **`bot_jumpahead`** (0): a jump begun from its run-up's start when it is
+  the link after next. Built for the moves' lost speed, changed none of
+  it (see botlib_moves.c); off.
+
+New measures in `score.py`: `speed by place`, `look by place`, `look by
+place+way` (the measure within each place the bots were in, weighted by
+their share of it). `an/`: `wall.py` and `wallpos.py` (views stopped by a
+wall, by what moved the bot), `drivers.py` (time and speed by the same),
+`plan.py` (the planner's cost a frame), `peekp.py`/`peekb.py`/`snmove.py`/
+`snhit.py` (sniper shots: footwork, rate, kills), `detail.py`.
+
+**Open, speed**: 350 u/s and over is 18% of the players' frames, 13% of
+the bots' by their own velocity (9-10% by the demo's positions). On the
+players' pieces the bots have 22-24%; the loss is the jump moves (28-31%
+of their time, 9-10% that fast, 18-22% of it stood: a planned jump ends
+stopped on its landing, a failed run-up is 120 units back and round),
+botlib's own paths (23%, 37-41% of it stood) and fights (9%).
+
 ## Where it stands, 13 Dec 2026 (start here)
 
+- The section above (13 Dec) is committed locally only, not deployed and
+  not pushed; none of it has been seen in play.
 - The AWS server runs `1066dc8a` since 12 Dec 22:12 UTC; pushed to
   `origin/experimental-mvd-bots` at the same commit. Backup of the library
   before it: `gamearm64.so.bak-ladder-20261212`, beside the live one.
 - After the restart: 7 bot-only rounds, no crash, no broken view. **The
   ladder fix has not been seen with a player in the game yet**: the next
   server demo with somebody in it is the check (`evd`, then `lad.py`).
+- `~/q2pro-bots-scratch/pdemo` has the 64 newest full gangsta demos from the
+  laptop and `players.txt` their dump (one `sdump` run over all of them:
+  a run a file restarts the trail ids). In local games the bots count as
+  humans (`bot_countashuman 1`), so `evlib`'s scripts list them as people.
 - Test setup kept outside the repo in `~/q2pro-bots-scratch` (the old
   scratch directory was in `/tmp`): `game.sh` (a recorded local bot game),
   `ltab.sh` (ladder drill; needs a library built with `an/ladtest.patch`),

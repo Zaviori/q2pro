@@ -348,6 +348,7 @@ static void mv_keys(float yaw, const vec3_t wish, usercmd_t *ucmd)
 // leaves its own turn in bi - near a ladder node it set one each frame,
 // and the move's turn from there came up 20-70 degrees short of the
 // ladder every frame: 93 of 180 climbs stood at its foot for 8 s)
+static float mv_look(edict_t *ent, const bot_move_t *m, float was, float *pitch);
 static void mv_view_ent(edict_t *ent, bot_input_t *bi, usercmd_t *ucmd, float yaw, float pitch)
 {
 	if (ent && ent->client && gi.cvar("bot_moveview", "1", 0)->value > 0) {
@@ -492,11 +493,51 @@ qboolean BOTLIB_MoveActive(edict_t *ent)
 	if (ent->bot.bi.actionflags & ACTION_HOLDPOS)
 		return false;
 	int i = mv_find(ent->bot.current_node, ent->bot.next_node);
+	/*
+	 * The jump after the next node, seen coming ("bot_jumpahead", 0: off, see below). A
+	 * move began with the bot at its takeoff - the path's node - come
+	 * from any side and all but stood: 300 run-ups in 600 s of two games
+	 * failed in the move's first frame (36% off the line, 63% on it at a
+	 * median -11 u/s along it), each one 120 units back, round and at it
+	 * again. The moves were a quarter of the bots' time (a made double
+	 * jump 2 s, a failed one 3.3), half of it under 250 u/s, and over
+	 * half of all their frames with the view at a wall. A player comes
+	 * to a jump already running at it. So with the takeoff within 320
+	 * and the way to the run-up's start and from there to the takeoff
+	 * clear, the move begins here, at the run-up's start - not by way of
+	 * the takeoff.
+	 * Off: 3 x 480 s each way it began 666 moves so and changed nothing
+	 * that it was for - the moves 31% of the time against 28, a made
+	 * double jump 2.0 s against 1.9, 350 u/s and over 13.1% of frames
+	 * against 12.9 - with a quarter more jumps tried (double jumps made
+	 * 63% against 65) and more plan searches.
+	 */
+	qboolean ahead = false;
+	if (i < 0 && gi.cvar("bot_jumpahead", "0", 0)->value > 0 && ent->groundentity) {
+		for (int k = 0; k + 1 < ent->bot.node_list_count && k + 1 < MAX_NODELIST; k++) {
+			if (ent->bot.node_list[k] != ent->bot.next_node)
+				continue;
+			int j = mv_find(ent->bot.node_list[k], ent->bot.node_list[k + 1]);
+			if (j >= 0 && mv.moves[j].kind == BOT_MOVE_JUMP && mv_dist_xy(ent->s.origin, mv.moves[j].a) < 320 &&
+				fabsf(ent->s.origin[2] - mv.moves[j].a[2]) < 20) {
+				const bot_move_t *mj = &mv.moves[j];
+				vec3_t d = { mj->b[0] - mj->a[0], mj->b[1] - mj->a[1], 0 }, start, a = { mj->a[0], mj->a[1], ent->s.origin[2] };
+				VectorNormalize(d);
+				VectorMA(a, -MV_BACKUP, d, start);
+				if (gi.trace(ent->s.origin, ent->mins, ent->maxs, start, ent, MASK_PLAYERSOLID).fraction == 1 &&
+					gi.trace(start, ent->mins, ent->maxs, a, ent, MASK_PLAYERSOLID).fraction == 1) {
+					i = j;
+					ahead = true;
+				}
+			}
+			break;
+		}
+	}
 	if (i < 0)
 		return false;
 	// a jump's run-up is the bot's own until near: it may come hopping
 	const bot_move_t *m = &mv.moves[i];
-	if (m->kind == BOT_MOVE_JUMP && mv_dist_xy(ent->s.origin, m->a) > (mv_hops(ent, m) ? MV_HOP_BACK + 80 : 160))
+	if (m->kind == BOT_MOVE_JUMP && !ahead && mv_dist_xy(ent->s.origin, m->a) > (mv_hops(ent, m) ? MV_HOP_BACK + 80 : 160))
 		return false;
 	if (m->kind == BOT_MOVE_JUMP && fabsf(ent->s.origin[2] - m->a[2]) > MV_FLOOR_Z)
 		return false;   // the takeoff is on another floor
@@ -515,6 +556,17 @@ qboolean BOTLIB_MoveActive(edict_t *ent)
 		return false;   // a ladder: the bot library walks it there
 	mv_bot[me].move = i;
 	mv_bot[me].phase = m->kind == BOT_MOVE_JUMP ? MV_APPROACH : m->kind == BOT_MOVE_LADDER_UP ? MV_CLIMB : MV_DESCEND;
+	if (ahead) {
+		// behind the takeoff on its line already: at it; else to the run-up's start
+		vec3_t d = { m->b[0] - m->a[0], m->b[1] - m->a[1], 0 };
+		VectorNormalize(d);
+		float along = (ent->s.origin[0] - m->a[0]) * d[0] + (ent->s.origin[1] - m->a[1]) * d[1];
+		float lat = fabsf((ent->s.origin[0] - m->a[0]) * d[1] - (ent->s.origin[1] - m->a[1]) * d[0]);
+		if (along > -MV_BACKUP + 24 || lat > MV_TAKEOFF_LAT)
+			mv_bot[me].phase = MV_BACKUP_RUN;
+		if (getenv("DN_POS"))   // AHEAD temporary
+			gi.dprintf("AHEAD %d c%d move %d along %.0f lat %.0f phase %d\n", (int)level.framenum, me, i, along, lat, mv_bot[me].phase);
+	}
 	mv_bot[me].started = level.framenum;
 	mv_bot[me].tries = 0;
 	mv_bot[me].via = false;
@@ -1290,6 +1342,7 @@ qboolean BOTLIB_MovePlanStep(edict_t *ent, usercmd_t *ucmd)
 	ucmd->sidemove = c->side;
 	ucmd->upmove = c->up;
 	short yaw = c->yaw;
+	float pitch = 0;
 	if (gi.cvar("bot_jumplook", "1", 0)->value > 0 && mv_bot[me].move >= 0 && mv_bot[me].move < mv.count) {
 		// the plan's push in the world under a view of its own: at the
 		// landing, or within the watch of a man seen lately, turned 45
@@ -1297,7 +1350,11 @@ qboolean BOTLIB_MovePlanStep(edict_t *ent, usercmd_t *ucmd)
 		// swung up to 170 in one, strafing for speed)
 		const bot_move_t *m = &mv.moves[mv_bot[me].move];
 		float was = i ? ent->bot.bi.viewangles[YAW] : ent->client->v_angle[YAW];
-		float want = mv_dist_xy(ent->s.origin, m->b) > 48 ? mv_yaw_to(ent->s.origin, m->b) : was;
+		float wp, wasp = i ? ent->bot.bi.viewangles[PITCH] : ent->client->v_angle[PITCH];
+		float want = mv_look(ent, m, was, &wp);
+		if (wasp > 180)
+			wasp -= 360;
+		pitch = wasp + Q_clipf(wp - wasp, -c->msec * 0.2f, c->msec * 0.2f);
 		vec3_t o;
 		if (BOTLIB_ManWatched(ent, o)) {
 			float bear = mv_yaw_to(ent->s.origin, o), cone = gi.cvar("bot_watchcone", "60", 0)->value;
@@ -1312,11 +1369,45 @@ qboolean BOTLIB_MovePlanStep(edict_t *ent, usercmd_t *ucmd)
 		ucmd->sidemove = (short)lrintf(side);
 	}
 	ucmd->angles[YAW] = yaw - ent->client->ps.pmove.delta_angles[YAW];
-	ucmd->angles[PITCH] = -ent->client->ps.pmove.delta_angles[PITCH];
+	ucmd->angles[PITCH] = ANGLE2SHORT(pitch) - ent->client->ps.pmove.delta_angles[PITCH];
 	ucmd->angles[ROLL] = -ent->client->ps.pmove.delta_angles[ROLL];
 	ent->bot.bi.viewangles[YAW] = SHORT2ANGLE(yaw);
-	ent->bot.bi.viewangles[PITCH] = 0;
+	ent->bot.bi.viewangles[PITCH] = pitch;
 	return true;
+}
+
+/*
+ * Where to look over a jump. At the landing (bot_jumplook) was a wall a
+ * quarter of the time: the landing is up on a box or a ledge, and flat
+ * at it from below is its side - the moves were 26% of the bots' frames
+ * and over half of all their frames with the view stopped within 100
+ * units (16.7% of them on the server, a player's 9.6%; 13 Dec 2026).
+ * "bot_jumpfield" (1): running at the takeoff or in the air, the view is
+ * where the players looked from there moving that way (the look field,
+ * one of its ways, not at a wall) - else at the landing, as it was, but
+ * up at where it will stand, not flat at the box. Backing up for a
+ * run-up it stays on the landing: the view that went with the feet there
+ * was the spinning.
+ */
+static float mv_look(edict_t *ent, const bot_move_t *m, float was, float *pitch)
+{
+	float want = was;
+	*pitch = 0;
+	if (mv_dist_xy(ent->s.origin, m->b) > 48) {
+		want = mv_yaw_to(ent->s.origin, m->b);
+		if (gi.cvar("bot_jumpfield", "1", 0)->value > 0)
+			*pitch = Q_clipf(-RAD2DEG(atan2f(m->b[2] + 22 - (ent->s.origin[2] + ent->viewheight), mv_dist_xy(ent->s.origin, m->b))), -35, 35);
+	}
+	if (gi.cvar("bot_jumpfield", "1", 0)->value > 0) {
+		vec3_t d = { m->b[0] - m->a[0], m->b[1] - m->a[1], 0 };
+		VectorNormalize(d);
+		float fy, fp;
+		if ((!ent->groundentity || ent->velocity[0] * d[0] + ent->velocity[1] * d[1] > 50) && BOTLIB_FieldLook(ent, &fy, &fp)) {
+			want = fy;
+			*pitch = fp;
+		}
+	}
+	return want;
 }
 
 // The view over a jump: near it, at the landing - the run-up backed into
@@ -1327,10 +1418,10 @@ qboolean BOTLIB_MovePlanStep(edict_t *ent, usercmd_t *ucmd)
 // whoever was there (12 Dec 2026). Over the landing, as it is.
 static void mv_jump_view(edict_t *ent, const bot_move_t *m, bot_input_t *bi, usercmd_t *ucmd, float walk_yaw)
 {
-	float yaw = walk_yaw;
+	float yaw = walk_yaw, pitch = 0;
 	if (gi.cvar("bot_jumplook", "1", 0)->value > 0 && mv_dist_xy(ent->s.origin, m->a) < 260)
-		yaw = mv_dist_xy(ent->s.origin, m->b) > 48 ? mv_yaw_to(ent->s.origin, m->b) : ent->client->v_angle[YAW];
-	mv_view_ent(ent, bi, ucmd, yaw, 0);
+		yaw = mv_look(ent, m, ent->client->v_angle[YAW], &pitch);
+	mv_view_ent(ent, bi, ucmd, yaw, pitch);
 }
 
 static qboolean mv_jump(edict_t *ent, int me, const bot_move_t *m, bot_input_t *bi, usercmd_t *ucmd)
@@ -1598,7 +1689,11 @@ static qboolean mv_jump(edict_t *ent, int me, const bot_move_t *m, bot_input_t *
 	} else if (BOTLIB_RealKeys(ent) && gi.cvar("bot_jumpplan", "1", 0)->value > 0 && !mv_plan[me].tried && ent->groundentity &&
 			   ent->client->ps.pmove.pm_type == PM_NORMAL && !lights_camera_action &&
 			   lat < MV_TAKEOFF_LAT && v_along >= 150 && along <= 24 && along > -(v_along / HZ) - 60 &&
-			   mv_plan_make(ent, me, m, d, 0)) {
+			   // one plan a run-up: a search that fails is the whole budget
+			   // (8000 steps of the player movement, 16-40 ms on the server),
+			   // and run again each frame of the run-up it was two or three
+			   // such frames on end for one found in 22 (bot_planretry 1)
+			   (mv_plan[me].tried = gi.cvar("bot_planretry", "0", 0)->value <= 0, mv_plan_make(ent, me, m, d, 0))) {
 		mv_bot[me].phase = MV_FLIGHT;
 		return true;
 	} else if (along > -24) {
@@ -1617,6 +1712,9 @@ static qboolean mv_jump(edict_t *ent, int me, const bot_move_t *m, bot_input_t *
 				mv_keys(bi->viewangles[YAW], d, ucmd);
 			return true;
 		}
+		if (getenv("DN_POS"))   // RUNUP temporary: why the run-up was no jump
+			gi.dprintf("RUNUP %d c%d move %d z2 %.0f try %d lat %.0f along %.0f v %.0f need %.0f age %d planned %d\n", (int)level.framenum, me, (int)(m - mv.moves), m->z2,
+				mv_bot[me].tries, lat, along, v_along, m->speed * 0.92f, (int)level.framenum - mv_bot[me].started, mv_plan[me].tried);
 		if (++mv_bot[me].tries > MV_TRIES) {
 			mv_end(me);
 			return false;

@@ -8,6 +8,8 @@ double dn_prof[24];
 static double dn_now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1e3 + t.tv_nsec / 1e6; }
 #define PROF(i, stmt) do { double _t = dn_now(); stmt; dn_prof[i] += dn_now() - _t; } while (0)
 static qboolean bot_reacting[MAX_CLIENTS + 1];   // AIM temporary
+static float flick_fix_yaw[MAX_CLIENTS + 1];     // the view a sniper's flick left, for the turn limit's next frame
+static int flick_fix_at[MAX_CLIENTS + 1];
 // the fire changes for one team only, given DN_AB (an A/B test)   // ABTEST temporary
 /*
  * "bot_realkeys": the bots move by their keys alone, as a player's client
@@ -1059,7 +1061,7 @@ void BOTLIB_BotInputToUserCommand(edict_t* ent, bot_input_t* bi, usercmd_t* ucmd
 		BOTLIB_ViewWatch(ent, bi, ucmd);                        // nor its back to a man it just saw
 		ucmd->angles[YAW] = ANGLE2SHORT(bi->viewangles[YAW]);
 		ucmd->angles[PITCH] = ANGLE2SHORT(bi->viewangles[PITCH]);
-		if (!BOTLIB_DodgeRun(ent, bi, ucmd))    // just shot at: off the spot
+		if (!BOTLIB_DodgeRun(ent, bi, ucmd) && !BOTLIB_PeekRun(ent, bi, ucmd))    // just shot at: off the spot; a sniper back out for the next
 			BOTLIB_CrouchField(ent, ucmd);      // and crouched where they crouch
 	}
 
@@ -1278,6 +1280,8 @@ void BOTLIB_BotInputToUserCommand(edict_t* ent, bot_input_t* bi, usercmd_t* ucmd
 		static float sent_yaw[MAX_CLIENTS + 1], last_turn[MAX_CLIENTS + 1];
 		static int sent_at[MAX_CLIENTS + 1];
 		int me = ent - g_edicts;
+		if (me >= 1 && me <= MAX_CLIENTS && flick_fix_at[me] == level.framenum)
+			sent_yaw[me] = flick_fix_yaw[me];       // (the flick's shot turned it on after this)
 		if (getenv("DN_TURN") && me >= 1 && me <= MAX_CLIENTS && sent_at[me] == level.framenum) {     // TURN temporary
 			float d = anglemod(bi->viewangles[YAW] - sent_yaw[me] + 180) - 180;
 			if (fabsf(d) > 90)
@@ -1351,6 +1355,80 @@ void BOTLIB_BotInputToUserCommand(edict_t* ent, bot_input_t* bi, usercmd_t* ucmd
 				last_turn[me] = 0;
 			sent_yaw[me] = bi->viewangles[YAW];
 			sent_at[me] = level.framenum + 1;
+		}
+	}
+
+	/*
+	 * The sniper's shot: a flick. The rifle through the scope has no
+	 * spread at any speed, and players fire it moving - half their shots
+	 * at 200 u/s and more, 14 a minute carried. The bots' aim wanders 2-6
+	 * degrees round a man, fine for an M4's cone and never inside the
+	 * rifle's gate (his chest within 14 units: 3.8% of the frames with a
+	 * man in sight, an M4's 61%; 3 shots a minute). So, a man in clear
+	 * sight for a moment (0.1 s + 0.04 a skill point under 10 + up to
+	 * 0.3) and the view within "bot_sniperflick_cone" (12) degrees of
+	 * him, the rifle ready: the view goes on to him this frame and the
+	 * shot with it, off by a hand's error - "bot_sniperflick_err" (30)
+	 * units less "bot_sniperflick_step" (2) a skill point at the target,
+	 * more for his speed and its own ("bot_sniperflick" 0: as before).
+	 */
+	{
+		static int fl_from[MAX_CLIENTS + 1], fl_last[MAX_CLIENTS + 1], fl_wait[MAX_CLIENTS + 1], fl_him[MAX_CLIENTS + 1];
+		int me = ent - g_edicts;
+		edict_t *e = ent->enemy;
+		if (me >= 1 && me <= MAX_CLIENTS && gi.cvar("bot_sniperflick", "1", 0)->value > 0 && ent->bot.see_enemies && e && e->inuse && e->client &&
+			IS_ALIVE(e) && !reacting && !special_move && !BOTLIB_LadderOn(ent) && bot_sniper_zoomed(ent)) {
+			vec3_t eye = { ent->s.origin[0], ent->s.origin[1], ent->s.origin[2] + ent->viewheight }, pt, d, ang;
+			VectorCopy(e->s.origin, pt);
+			pt[2] += (e->client->ps.pmove.pm_flags & PMF_DUCKED) ? -4 : 8;
+			if (gi.trace(eye, NULL, NULL, pt, ent, MASK_SOLID).fraction == 1) {
+				float sk = BOTLIB_SkillLevel(ent);
+				if (fl_last[me] < level.framenum - 3 || fl_last[me] > level.framenum || fl_him[me] != e - g_edicts) {
+					fl_from[me] = level.framenum;
+					fl_wait[me] = (int)((0.1f + 0.04f * max(10 - sk, 0) + 0.3f * random()) * HZ);
+				}
+				fl_last[me] = level.framenum;
+				fl_him[me] = e - g_edicts;
+				VectorSubtract(pt, eye, d);
+				float dist = VectorLength(d);
+				vectoangles(d, ang);
+				if (ang[PITCH] > 180)
+					ang[PITCH] -= 360;
+				float cone = gi.cvar("bot_sniperflick_cone", "12", 0)->value;
+				float vp = bi->viewangles[PITCH] > 180 ? bi->viewangles[PITCH] - 360 : bi->viewangles[PITCH];
+				if (level.framenum - fl_from[me] >= fl_wait[me] && ent->client->weaponstate == WEAPON_READY && ent->client->sniper_rds > 0 &&
+					canFire(ent) && fabsf(anglemod(ang[YAW] - bi->viewangles[YAW] + 180) - 180) <= cone && fabsf(ang[PITCH] - vp) <= cone) {
+					float sd = max(gi.cvar("bot_sniperflick_err", "30", 0)->value - gi.cvar("bot_sniperflick_step", "2", 0)->value * sk, 4);
+					sd *= (1 + sqrtf(e->velocity[0] * e->velocity[0] + e->velocity[1] * e->velocity[1]) / 400) *
+						  (1 + sqrtf(ent->velocity[0] * ent->velocity[0] + ent->velocity[1] * ent->velocity[1]) / 600);
+					float u1 = random(), u2 = random();
+					if (u1 < 1e-6f)
+						u1 = 1e-6f;
+					float r = sqrtf(-2 * logf(u1));
+					float yaw = anglemod(ang[YAW] + RAD2DEG(atan2f(sd * r * cosf(2 * M_PI * u2), dist)));
+					float pitch = ang[PITCH] + RAD2DEG(atan2f(sd * 0.6f * r * sinf(2 * M_PI * u2), dist));
+					// the keys turned back by as much: the same push in the world
+					vec3_t a0 = { 0, bi->viewangles[YAW], 0 }, a1 = { 0, yaw, 0 }, f0, r0, f1, r1, wish;
+					AngleVectors(a0, f0, r0, NULL);
+					AngleVectors(a1, f1, r1, NULL);
+					for (int i = 0; i < 3; i++)
+						wish[i] = f0[i] * ucmd->forwardmove + r0[i] * ucmd->sidemove;
+					ucmd->forwardmove = Q_clipf(DotProduct(wish, f1), -SPEED_RUN, SPEED_RUN);
+					ucmd->sidemove = Q_clipf(DotProduct(wish, r1), -SPEED_RUN, SPEED_RUN);
+					bi->viewangles[YAW] = yaw;
+					bi->viewangles[PITCH] = pitch;
+					ucmd->angles[YAW] = ANGLE2SHORT(yaw);
+					ucmd->angles[PITCH] = ANGLE2SHORT(pitch);
+					ucmd->buttons |= BUTTON_ATTACK;
+					flick_fix_yaw[me] = yaw;
+					flick_fix_at[me] = level.framenum + 1;
+					fl_from[me] = level.framenum;
+					fl_wait[me] = (int)((0.1f + 0.04f * max(10 - sk, 0) + 0.3f * random()) * HZ);
+					if (getenv("DN_SEE"))   // FLICK temporary
+						gi.dprintf("FLICK %d c%d c%d dist %.0f sd %.0f speed %.0f his %.0f\n", (int)level.framenum, me, fl_him[me], dist, sd,
+							sqrtf(ent->velocity[0] * ent->velocity[0] + ent->velocity[1] * ent->velocity[1]), sqrtf(e->velocity[0] * e->velocity[0] + e->velocity[1] * e->velocity[1]));
+				}
+			}
 		}
 	}
 

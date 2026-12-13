@@ -292,8 +292,79 @@ void BOTLIB_SkillLoadout(edict_t *self)
 // The whole choice, weapon and item, as a bot makes it on joining - and
 // again for every bot when !botskill changes the skill (the choice is
 // only made once: the bots kept their weapons after it)
+/*
+ * One sniper a team. Players in a 4 v 4 mostly have one rifle on each
+ * side; the bots chose theirs alone, by skill (a tenth of them at 10), so
+ * most bot teams had none, and a team with a player sniping could have
+ * two or three. At LIGHTS, before the spawn, each team of bot_teamsniper_min
+ * (4) or more is counted, players and bots alike: with none, a bot takes
+ * the rifle (the chance bot_teamsniper, 1, each round - it keeps it, so
+ * the team has one from then on); with more than one, bots give theirs
+ * up until one is left - first the bots that were handed it here, back
+ * to what they carried, and never a player's. So a player who picks the
+ * rifle is the team's sniper from the next round, and one who puts it
+ * down is replaced.
+ */
+static int sniper_was[MAX_CLIENTS + 1];     // what a bot handed the rifle here carried before
+
+void BOTLIB_TeamSnipers(void)
+{
+	float p = gi.cvar("bot_teamsniper", "1", 0)->value;
+	int min = (int)gi.cvar("bot_teamsniper_min", "4", 0)->value;
+	if (p <= 0 || !teamplay->value || !WPF_ALLOWED(SNIPER_NUM))
+		return;
+	for (int team = TEAM1; team <= teamCount; team++) {
+		edict_t *with[MAX_CLIENTS], *without[MAX_CLIENTS];
+		int nw = 0, no = 0, n = 0, players = 0;
+		for (int i = 1; i <= game.maxclients; i++) {
+			edict_t *e = &g_edicts[i];
+			if (!e->inuse || !e->client || e->client->resp.team != team || e->client->resp.subteam)
+				continue;
+			n++;
+			qboolean sn = e->client->pers.chosenWeapon && e->client->pers.chosenWeapon->typeNum == SNIPER_NUM;
+			if (!e->is_bot)
+				players += sn;
+			else if (sn)
+				with[nw++] = e;
+			else
+				without[no++] = e;
+		}
+		if (n < min)
+			continue;
+		if (!players && !nw) {
+			if (!no || random() >= p)
+				continue;
+			edict_t *e = without[rand() % no];
+			sniper_was[e - g_edicts] = e->client->pers.chosenWeapon ? e->client->pers.chosenWeapon->typeNum : 0;
+			ACEAI_Cmd_Choose_Weapon_Num(e, SNIPER_NUM);
+			if (getenv("DN_POS"))   // TEAMSNIPER temporary
+				gi.dprintf("TEAMSNIPER %d team %d c%d takes it (was %d)\n", (int)level.framenum, team, (int)(e - g_edicts), sniper_was[e - g_edicts]);
+			continue;
+		}
+		// the ones handed it here go first
+		for (int pass = 0; pass < 2; pass++)
+			for (int k = 0; k < nw && players + nw > 1; k++) {
+				edict_t *e = with[k];
+				int was = sniper_was[e - g_edicts];
+				if (!pass && !was)
+					continue;
+				if (!was || was == SNIPER_NUM || !WPF_ALLOWED(was))
+					was = WPF_ALLOWED(M4_NUM) && (random() < 0.67f || !WPF_ALLOWED(MP5_NUM)) ? M4_NUM : MP5_NUM;
+				if (!WPF_ALLOWED(was))
+					continue;   // nothing else to carry
+				ACEAI_Cmd_Choose_Weapon_Num(e, was);
+				sniper_was[e - g_edicts] = 0;
+				if (getenv("DN_POS"))   // TEAMSNIPER temporary
+					gi.dprintf("TEAMSNIPER %d team %d c%d gives it up for %d (players with one %d)\n", (int)level.framenum, team, (int)(e - g_edicts), was, players);
+				with[k--] = with[--nw];
+			}
+	}
+}
+
 void BOTLIB_ChooseLoadout(edict_t *ent)
 {
+	if (ent - g_edicts >= 1 && ent - g_edicts <= MAX_CLIENTS)
+		sniper_was[ent - g_edicts] = 0;
 	if (!bot_personality->value) {
 		BOTLIB_SmartWeaponSelection(ent); // This is an excellent way to choose good weapon variety
 	} else {
