@@ -1,6 +1,6 @@
 import sys,re,math,collections,lad
 R=[]
-for l in open('../nav/gangsta.openings'):
+for l in open('/home/antti/q2pro-bots-scratch/nav/gangsta.openings'):
     if l[0]!='w': continue
     t=l.split('e')[0].split(); k=int(t[1]); v=list(map(int,t[2:2+6*k])); R.append([v[i*6:i*6+6] for i in range(k)])
 W={}

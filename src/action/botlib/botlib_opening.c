@@ -96,6 +96,7 @@ static struct {
 	int     hp, hurt_at;      // its health last frame, and when it last went down
 	int     seen_at;        // when it first played on with an enemy in sight (0: none)
 	int     kick_at;        // a launched double jump: the frame of its second jump
+	int     plan_j, plan_k, plan_tries;     // a climb of the piece's planned along his track: its landing frame (0 none), its takeoff's, searches run
 	int     bad_until;      // a launch it could not make: pieces from there barred till then
 	vec3_t  bad_at;         // where it stood
 	float   kick_top;       // and the height it makes for
@@ -3204,6 +3205,7 @@ static int op_by_chain(edict_t *self, int me, int *list, float *dist, int n)
 
 static void op_let_go(edict_t *self, int me, const char *why)
 {
+	op_bot[me].plan_j = 0;
 	{
 		const op_run_t *r = &op.runs[op_bot[me].run];
 		int t = op_time(op_bot[me].t0);
@@ -5114,7 +5116,7 @@ static qboolean op_active(edict_t *self, int me)
 	// onto his frames in the air again and again - the bot hung at the
 	// ledge's face at 20 u/s, "following" a jump it had already missed.
 	// Before the climb the rule below, on the ground; after it none)
-	float carev = gi.cvar("bot_climbcare", "4", 0)->value;
+	float carev = gi.cvar("bot_climbcare", "7", 0)->value;
 	qboolean care = carev > 0;
 	if (care && r->climb_t >= 0 && t >= r->climb_t - 15 && t <= r->climb_t + 25)
 		behind = false;
@@ -5126,6 +5128,90 @@ static qboolean op_active(edict_t *self, int me)
 	if (carev >= 5 && r->climb_t >= 0 && t >= r->climb_t - 15 && t <= r->climb_t && off > 48 && op_bot[me].resync < 30 &&
 		gi.cvar("bot_opsync", "1", 0)->value > 0 && op_hops_in(r))
 		behind = true;
+	/*
+	 * 6: his climb planned along his own track, and the piece played on
+	 * from where it lands (BOTLIB_TrackPlan: the piece's frames from the
+	 * bot's to his landing are the track, the takeoff searched for by the
+	 * moment). 4 hands the climb to the nearest learned jump and lets the
+	 * piece go - the bot is off the player's route from its first climb
+	 * on. Every climb of the piece, not its first alone: any jump of his
+	 * that comes down 30 or more over its takeoff.
+	 */
+	if (op_bot[me].plan_j) {
+		if (BOTLIB_PlanOn(self))
+			return true;        // its commands are the bot's
+		int j = op_bot[me].plan_j;
+		op_bot[me].plan_j = 0;
+		vec3_t land, sh;
+		op_origin(&r->f[min(j, r->n - 1)], land);
+		op_shift(self, me, min(j, r->n - 1), sh);
+		VectorAdd(land, sh, land);
+		float dxy = sqrtf((land[0] - self->s.origin[0]) * (land[0] - self->s.origin[0]) + (land[1] - self->s.origin[1]) * (land[1] - self->s.origin[1]));
+		qboolean made = dxy < 72 && fabsf(land[2] - self->s.origin[2]) < 28;
+		if (getenv("DN_OP"))    // OP temporary
+			gi.dprintf("OPCLIMB %d c%d run %d k %d j %d made %d off %.0f dz %.0f t %d\n", (int)level.framenum, me, op_bot[me].run, op_bot[me].plan_k, j, made, dxy, self->s.origin[2] - land[2], t);
+		if (made && j + 1 < r->n) {
+			// the piece's clock to his landing: on from there
+			op_bot[me].t0 = level.framenum - j * HZ / 10;
+			op_bot[me].lost = 0;
+			return true;
+		}
+	}
+	if (carev >= 6 && self->groundentity && !BOTLIB_PlanOn(self)) {
+		// his next takeoff for a climb, within 0.6 s (7: for any jump - a
+		// hop chain to where he is down for good, 2.4 s of it at most)
+		int k = -1, j = -1;
+		for (int q = max(t - 1, 0); q <= t + 6 && q + 2 < r->n && k < 0; q++) {
+			if (!(r->f[q].flags & OPF_GROUND) || (r->f[q + 1].flags & OPF_GROUND))
+				continue;
+			if (carev >= 7) {
+				int e = q + 2;
+				while (e + 1 < r->n && e < q + 24 && !((r->f[e].flags & OPF_GROUND) && (r->f[e + 1].flags & OPF_GROUND)))
+					e++;
+				if (!(r->f[e].flags & OPF_GROUND)) {
+					// not down within it: to its last bounce
+					while (e > q + 2 && !(r->f[e].flags & OPF_GROUND))
+						e--;
+				}
+				if (e > q + 1 && (r->f[e].flags & OPF_GROUND)) {
+					k = q;
+					j = e;
+				}
+				break;
+			}
+			int e = q + 1;
+			float top = r->f[q].o[2];
+			while (e < r->n && e < q + 20 && (!(r->f[e].flags & OPF_GROUND) || r->f[e].o[2] - r->f[q].o[2] < 30)) {
+				if (r->f[e].o[2] > top)
+					top = r->f[e].o[2];
+				if ((r->f[e].flags & OPF_GROUND) && r->f[e].o[2] < top - 30 && r->f[e].o[2] - r->f[q].o[2] < 12)
+					break;      // down again on its own floor: a hop, no climb
+				e++;
+			}
+			if (e < r->n && e < q + 20 && (r->f[e].flags & OPF_GROUND) && r->f[e].o[2] - r->f[q].o[2] >= 30) {
+				k = q;
+				j = e;
+			}
+		}
+		if (k >= 0 && op_bot[me].plan_k != k + op_bot[me].run * 1000)
+			op_bot[me].plan_tries = 0;
+		if (k >= 0 && op_bot[me].plan_tries < (int)gi.cvar("bot_climbplans", "3", 0)->value) {
+			static float pts[64][3];
+			int n = 0;
+			for (int q = max(t - 2, 0); q <= j && n < 64; q++, n++) {
+				vec3_t sh;
+				op_origin(&r->f[q], pts[n]);
+				op_shift(self, me, q, sh);
+				VectorAdd(pts[n], sh, pts[n]);
+			}
+			op_bot[me].plan_k = k + op_bot[me].run * 1000;
+			op_bot[me].plan_tries++;
+			if (BOTLIB_TrackPlan(self, (const float (*)[3])pts, n, k - max(t - 2, 0), -op_bot[me].run - 1)) {
+				op_bot[me].plan_j = j;
+				return true;
+			}
+		}
+	}
 	// 3: his run-up, then the jump planned - the climb handed to the nav
 	// graph before his takeoff, not after his jump has failed
 	if (carev >= 3 && carev < 4 && r->climb_t >= 0 && t >= r->climb_t - 4 && t <= r->climb_t && self->groundentity) {
@@ -5282,6 +5368,15 @@ float BOTLIB_BestPush(const vec3_t v, const vec3_t vd, qboolean ground, vec3_t w
 		}
 	}
 	return keys;
+}
+
+float BOTLIB_BestPush1(const vec3_t v, const vec3_t vd, qboolean ground, vec3_t wish)
+{
+	qboolean was = bp_one;
+	bp_one = true;
+	float k = BOTLIB_BestPush(v, vd, ground, wish);
+	bp_one = was;
+	return k;
 }
 
 // The keys for this frame of the run: what puts the bot where the player
@@ -5812,6 +5907,21 @@ void BOTLIB_OpeningRun(edict_t *self, bot_input_t *bi, usercmd_t *ucmd)
 	AngleVectors(angles, forward, right, NULL);
 	ucmd->forwardmove = keys * DotProduct(wish, forward);
 	ucmd->sidemove = keys * DotProduct(wish, right);
+
+	// ...or the keys of looking ahead along his track (BOTLIB_TrackFollow):
+	// they take the frame's steps over, under the view set above
+	if (!op_bot[me].plan_j) {
+		static float pts[8][3];
+		int n = 0;
+		for (int h = 0; h < 8 && t + 1 + h < r->n; h++, n++) {
+			vec3_t sh;
+			op_origin(&r->f[t + 1 + h], pts[n]);
+			op_shift(self, me, t + 1 + h, sh);
+			VectorAdd(pts[n], sh, pts[n]);
+		}
+		if (n > 0)
+			BOTLIB_TrackFollow(self, (const float (*)[3])pts, n, (fk->flags & OPF_CROUCH) != 0);
+	}
 }
 
 /*
