@@ -3845,7 +3845,7 @@ static int ledge_piece(edict_t *self, const vec3_t land)
 					vec3_t a0;
 					op_origin(&r->f[0], a0);
 					float d = Distance(a0, self->s.origin) + 64 * random();
-					if (gi.cvar("bot_climbcare", "4", 0)->value > 0) {
+					if (gi.cvar("bot_climbcare", "7", 0)->value > 0) {
 						// his run-up is the bot's to make: none he began faster
 						// than the bot can be there (it came to his takeoff at
 						// 167 u/s to his 357), and rather a long one
@@ -5859,8 +5859,8 @@ void BOTLIB_OpeningRun(edict_t *self, bot_input_t *bi, usercmd_t *ucmd)
 			ucmd->upmove = SPEED_RUN;   // he was up in a hop already: catch it
 		else if (!(ft->flags & OPF_GROUND) && !(fk->flags & OPF_GROUND) && v[0] * v[0] + v[1] * v[1] > 320 * 320 &&
 			gi.cvar("bot_hopland", "1", 0)->value > 0 &&
-			!(r->climb_t >= 0 && t >= r->climb_t - 12 && t <= r->climb_t && gi.cvar("bot_climbcare", "4", 0)->value > 0 &&
-			  !(gi.cvar("bot_climbcare", "4", 0)->value >= 5 && op_hops_in(r)))) {
+			!(r->climb_t >= 0 && t >= r->climb_t - 12 && t <= r->climb_t && gi.cvar("bot_climbcare", "7", 0)->value > 0 &&
+			  !(gi.cvar("bot_climbcare", "7", 0)->value >= 5 && op_hops_in(r)))) {
 			// (5: unless he hopped into the climb himself - then a bot that
 			// does not hop runs the last of it under him, 706 u/s to 479)
 			// (not in the second before his climb: a hop of its own there had
