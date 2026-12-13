@@ -392,6 +392,23 @@ The drill, 300 s: time-outs 9-15 of 770 to 1-2 of 800, falls back down
 a ladder 0 against 3, openings' climbs 9 of 9 against 2 of 8; spins, backs
 and falls as they were.
 
+## Where it stands, 13 Dec 2026 (start here)
+
+- The AWS server runs `1066dc8a` since 12 Dec 22:12 UTC; pushed to
+  `origin/experimental-mvd-bots` at the same commit. Backup of the library
+  before it: `gamearm64.so.bak-ladder-20261212`, beside the live one.
+- After the restart: 7 bot-only rounds, no crash, no broken view. **The
+  ladder fix has not been seen with a player in the game yet**: the next
+  server demo with somebody in it is the check (`evd`, then `lad.py`).
+- Test setup kept outside the repo in `~/q2pro-bots-scratch` (the old
+  scratch directory was in `/tmp`): `game.sh` (a recorded local bot game),
+  `ltab.sh` (ladder drill; needs a library built with `an/ladtest.patch`),
+  `opab.sh` (A/B of the ladder switches), `evd` (demo to events), the nav
+  files, the server demos of 11-12 Dec, `final2.so` (the x86 build of
+  `1066dc8a`). Run them from that directory; games land in `games/`.
+- Open: the temporary debug lines (see Measuring) are still in the code;
+  only gangsta has been worked on.
+
 ## Measuring
 
 `tools/botmatch/` (scripts carry the scratch paths of the session that
