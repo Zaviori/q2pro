@@ -457,10 +457,74 @@ of their time, 9-10% that fast, 18-22% of it stood: a planned jump ends
 stopped on its landing, a failed run-up is 120 units back and round),
 botlib's own paths (23%, 37-41% of it stood) and fights (9%).
 
+## 13 Dec 2026, evening: the round's start and the mid-round fallbacks
+
+Deployed first: f63944ea to the AWS server at 14:58 UTC (the library
+before it `gamearm64.so.bak-snipers-20261213`; 150 s of bots after: 24
+slow frames, none over 50 ms). Everything below is local, after it.
+
+**Bots against players from ACTION!** (`an/opening.py`, `an/firstshot.py`):
+the bots had the players' speed for 2 s (median 266 u/s to 250) and then
+194 to 251-261; ground run by 10 s 2036 to 2217, off the start spot 567
+to 694. Players do not hold fire for the route: their first shot is a
+median 1.0 s after ACTION! (77% within 3 s; the bots' 4.1 s), fired
+running. Found and changed:
+
+- **Openings were cut at his first shot** (`op_trail`; `nav_op_shot` 1 is
+  the old cut): a median 1.1 s and 254 units after ACTION!, 47% under a
+  second. Whole - to 8 s, his death or first kill - 8.1 s and 1435. The
+  file has to be made again (`sv nav_routes 64` over the demos; the 64
+  in `~/q2pro-bots-scratch/pdemo` give the same 1600, the cap of 400 a
+  spawn): `nav_fullo/` there is the old set with the new openings, and
+  `NAV=<dir>` picks the set in `game.sh`. NOT on the server yet.
+- **An opening let go in the frame it was chosen**: `approach` was left
+  set by a walk to a piece the round before, and the opening went "why
+  approach" at t 0 - 23-27% of all openings. Cleared in `op_choose`.
+- **Behind him is still on his route** (`bot_opsync` 1): of the openings
+  let go "lost"/"gone" (47% of them, a median 2.4-2.9 s in) 86% were a
+  body or more behind him along his track, his hop chain at 485 u/s and
+  the bot's at 420. The clock is set back to where the bot is (3 s a
+  piece at most), as it was before a climb only.
+- **Up again on a landing** (`bot_hopland` 1): the hop through a landing
+  is armed in the air; a bot down out of step with him ran under him,
+  606 u/s to 402 in a frame of friction. On the ground over 320 u/s with
+  him in the air and coming down level within 0.8 s: jump.
+- `bot_openkeep` 1 (the route kept with a man in sight) with whole
+  routes: worse (match 34% to 37, slower). Off as it was.
+
+3 x 480 s each: match 33% to 37%; on the players' pieces 35% of the time
+to 47; the bot library's paths 24% to 17; 350 u/s and over 13.7% of
+frames to 16.5 (players 18); ground by 10 s 2036 to 2102, off the start
+spot 550 to 621. Openings still end early: a quarter "lost" about 3 s
+in, 40% at ACTION! for a man in sight or a push.
+
+**What the bots do mid-round that is not the players' movement**
+(`an/flwhy.py`, the POS line's last fields): not a lack of pieces - "no
+piece starts near" is 0.4% of the time alive. It is `ledge_go`, the
+climbs players make, taken by the bot library's path (4.2% of the time,
+a median 130 u/s) and a planned jump (12.1%, 204 u/s, a quarter stood):
+16%. Roofs 3.6% (held, by design), perches 1.1%, between rounds 4%,
+bandaging 2.6%, a shot from nowhere or a dodge 2.7%.
+
+- **The climb by a piece of the players'** (`bot_ledgepiece` 1,
+  `ledge_piece`): one that starts within 160 of the bot and lands on that
+  ledge is played instead; looked for again every 0.3 s on the way. 114
+  of 192 climbs found one. On pieces 45.5% of the time to 51.2, the
+  ledge's path 3.9% to 1.8, its planned jumps 11.8% to 7.3; match the
+  same (37%). **Open**: of 91 such pieces followed up 31 ended for a man
+  in sight, 24 "lost"/"gone" after the takeoff (the jump not made), 16
+  on the walk to their start, 4 at their end - the path and the plan
+  then take the climb as before.
+
+Temporary lines added: FLNONE, LEDGEPIECE, HOPLAND, OPSYNC, AHEAD, the
+OPF line's `dz along lat pspeed`, the POS line's three last fields
+(why no piece, the bot library's state, the goal's kind).
+
 ## Where it stands, 13 Dec 2026 (start here)
 
-- The section above (13 Dec) is committed locally only, not deployed and
-  not pushed; none of it has been seen in play.
+- f63944ea (snipers, look, jump view) is on the AWS server since 13 Dec
+  14:58 UTC, not pushed. The evening's section above is committed
+  locally only; it needs the new `gangsta.openings` on the server too.
 - The AWS server runs `1066dc8a` since 12 Dec 22:12 UTC; pushed to
   `origin/experimental-mvd-bots` at the same commit. Backup of the library
   before it: `gamearm64.so.bak-ladder-20261212`, beside the live one.

@@ -3095,6 +3095,10 @@ static qboolean op_play_on(edict_t *self, int me, const op_run_t *r, int t)
 }
 
 static void op_let_go(edict_t *self, int me, const char *why);
+// FLWHY temporary: why a bot is on no piece this frame, and what set its wait
+static byte fl_why[MAX_CLIENTS + 1], fl_wait[MAX_CLIENTS + 1], fl_goal[MAX_CLIENTS + 1];
+int BOTLIB_FlowWhy(int me) { return fl_why[me]; }
+int BOTLIB_FlowGoal(int me) { return fl_goal[me]; }
 
 // Off the track near its climb: the climb handed to the nav graph - the
 // path to where the player landed goes by the players' jump link there,
@@ -3118,6 +3122,7 @@ static void op_climb_handoff(edict_t *self, int me, const op_run_t *r, int t)
 	self->bot.goal_node = node;
 	self->bot.state = BOT_MOVE_STATE_MOVE;
 	op_bot[me].retry_at = level.framenum + 3 * HZ;
+	fl_wait[me] = fl_goal[me] = 8;
 	if (getenv("DN_OP"))    // CLIMB temporary
 		gi.dprintf("CLIMBHAND %d c%d node %d land %.0f %.0f %.0f from z %.0f\n", (int)level.framenum, me, node, land[0], land[1], land[2], self->s.origin[2]);
 }
@@ -3196,6 +3201,7 @@ static void op_let_go(edict_t *self, int me, const char *why)
 	// players' movement first: the next piece at once (the bot library's
 	// paths are only for where there is none)
 	op_bot[me].retry_at = level.framenum + (was_flow ? 1 : FL_RETRY * HZ / 10);
+	fl_wait[me] = 6;
 	// a fresh path from where it is now
 	self->bot.state = BOT_MOVE_STATE_NAV;
 	self->bot.goal_node = INVALID;
@@ -3269,6 +3275,11 @@ static void op_choose(edict_t *self, int me)
 	op_bot[me].t0 = t0;
 	op_bot[me].lost = op_bot[me].resync = 0;
 	op_bot[me].lad = op_bot[me].lad_done = 0;
+	// (a walk to a piece's start the last round ended in: left set, it let
+	// the opening go "approach" in the frame it was chosen - 23-27% of all
+	// the openings chosen, 168 of 681 in nine games, the round then begun
+	// on the bot library's paths)
+	op_bot[me].approach = false;
 	BOTLIB_LadderEnd(self);
 }
 
@@ -3765,8 +3776,57 @@ static qboolean perch_go(edict_t *self, int me, qboolean sniper, int role, qbool
 // (1684,116) double jump to the ledge twice as often as players and stood
 // on the ledge half as often: none of the pieces they chose there climbed
 // (11 Dec 2026)
+/*
+ * ...by a piece of the players' that makes the climb, where one starts
+ * near ("bot_ledgepiece", 1): his run-up, his jump, his landing, played
+ * with the keys as any piece. The climbs went by the bot library's path
+ * to the takeoff and a planned jump from it - 16% of the bots' time alive
+ * (4.2% on the path at a median 130 u/s, 12.1% in the jump's run-ups at
+ * 204, a quarter of it stood), most of what they do mid-round that is not
+ * the players' movement. The path and the plan stay for where no piece
+ * goes up, and for a piece lost on the way (the 8 s still run).
+ */
+static int ledge_pick[MAX_CLIENTS + 1];
+
+static int ledge_piece(edict_t *self, const vec3_t land)
+{
+	int best = -1;
+	float bd = 1e9f;
+	if (gi.cvar("bot_ledgepiece", "1", 0)->value <= 0 || !self->groundentity)
+		return -1;
+	for (int dx = -2; dx <= 2; dx++)
+		for (int dy = -2; dy <= 2; dy++)
+			for (int dz = -1; dz <= 1; dz++) {
+				int h = fl_slot(fl_key(self->s.origin[0] + dx * FL_CELL, self->s.origin[1] + dy * FL_CELL, self->s.origin[2] + dz * FL_CELL), false);
+				for (int i = h >= 0 ? op.cell_head[h] : -1; i >= 0; i = op.next[i]) {
+					const op_run_t *r = &op.runs[i];
+					if (r->climb_t < 0 || !(r->f[0].flags & OPF_GROUND) || !op_allowed(self, i))
+						continue;
+					float ax = fabsf(r->f[0].o[0] - self->s.origin[0]), ay = fabsf(r->f[0].o[1] - self->s.origin[1]), az = fabsf(r->f[0].o[2] - self->s.origin[2]);
+					if (ax > FL_NEAR_XY || ay > FL_NEAR_XY || az > FL_NEAR_Z)
+						continue;
+					int j = r->climb_t + 1;
+					while (j < r->n && !(r->f[j].flags & OPF_GROUND))
+						j++;
+					if (j >= r->n || fabsf(r->f[j].o[0] - land[0]) > 96 || fabsf(r->f[j].o[1] - land[1]) > 96 || fabsf(r->f[j].o[2] - land[2]) > 32)
+						continue;
+					vec3_t a0;
+					op_origin(&r->f[0], a0);
+					float d = Distance(a0, self->s.origin) + 64 * random();
+					if (d >= bd)
+						continue;
+					if ((ax > FL_START_XY / 2 || ay > FL_START_XY / 2) && !fl_walkable(self, a0))
+						continue;
+					bd = d;
+					best = i;
+				}
+			}
+	return best;
+}
+
 static qboolean ledge_go(edict_t *self, int me, qboolean push)
 {
+	ledge_pick[me] = -1;
 	float chance = gi.cvar("bot_ledge", "0.5", 0)->value;
 	if (chance <= 0 || push) {
 		op_bot[me].ledge_until = 0;
@@ -3780,6 +3840,9 @@ static qboolean ledge_go(edict_t *self, int me, qboolean push)
 				gi.dprintf("LEDGEUP %d c%d\n", (int)level.framenum, me);
 			return false;
 		}
+		// on the way to it: a piece that goes up from here, should one start near now
+		if ((level.framenum + me) % 3 == 0 && (ledge_pick[me] = ledge_piece(self, o)) >= 0)
+			return false;
 		if (self->bot.state == BOT_MOVE_STATE_MOVE && self->bot.goal_node == op_bot[me].ledge)
 			return true;
 		if (BOTLIB_CanGotoNode(self, op_bot[me].ledge, false)) {
@@ -3809,6 +3872,11 @@ static qboolean ledge_go(edict_t *self, int me, qboolean push)
 	op_bot[me].ledge = node;
 	VectorCopy(land, op_bot[me].ledge_at);
 	op_bot[me].ledge_until = level.framenum + 8 * HZ;
+	if ((ledge_pick[me] = ledge_piece(self, land)) >= 0) {
+		if (getenv("DN_OP"))    // LEDGE temporary
+			gi.dprintf("LEDGE %d c%d to %.0f %.0f %.0f from %.0f %.0f %.0f piece %d\n", (int)level.framenum, me, land[0], land[1], land[2], self->s.origin[0], self->s.origin[1], self->s.origin[2], ledge_pick[me]);
+		return false;
+	}
 	self->bot.goal_node = node;
 	self->bot.state = BOT_MOVE_STATE_MOVE;
 	if (getenv("DN_OP"))    // LEDGE temporary
@@ -4175,6 +4243,7 @@ static qboolean fl_choose(edict_t *self, int me)
 		return false;
 	if (!team_round_going || lights_camera_action > 0 || self->bot.see_enemies ||
 		BOTLIB_MoveBusy(self) || op_bot[me].retry_at > level.framenum) {
+		fl_why[me] = !team_round_going || lights_camera_action > 0 ? 3 : self->bot.see_enemies ? 4 : BOTLIB_MoveBusy(self) ? 5 : fl_wait[me];
 		if (getenv("DN_OP") && op_bot[me].slow >= FL_SLOW && op_bot[me].slow % 10 == 0)   // OP temporary
 			gi.dprintf("FLNO %d c%d %s\n", (int)level.framenum, me, !team_round_going ? "noround" : lights_camera_action > 0 ? "lca" : !self->groundentity ? "air" :
 				self->bot.see_enemies ? "enemy" : BOTLIB_MoveBusy(self) ? "move" : "retry");
@@ -4241,6 +4310,7 @@ static qboolean fl_choose(edict_t *self, int me)
 	// the enemy's spawn tells where he comes from early in the round; by
 	// the end of it he is anywhere
 	float sp = gi.cvar("bot_sidepaths", "1", 0)->value * max(0.25f, 1 - current_round_length / (gi.cvar("bot_spawnlook_fade", "45", 0)->value * HZ));
+	int fl_pre[2] = { nc, nn };     // FLWHY temporary
 	nc = op_by_side(self, cand, NULL, nc, sp);
 	nn = op_by_side(self, near, near_d, nn, sp);
 	nc = op_by_weapon(self, cand, NULL, nc);
@@ -4284,8 +4354,30 @@ static qboolean fl_choose(edict_t *self, int me)
 		late = true;
 		hunt = 1;
 	}
-	if (roof_go(self, me, role, push) || ledge_go(self, me, push) || perch_go(self, me, sniper, role, push))
+	if ((fl_why[me] = 9, roof_go(self, me, role, push)) || (fl_why[me] = 13, ledge_go(self, me, push)) || (fl_why[me] = 14, perch_go(self, me, sniper, role, push))) {
+		fl_goal[me] = fl_why[me];
 		return false;
+	}
+	fl_why[me] = 0;
+	if (ledge_pick[me] >= 0) {
+		// the players' own way up the climb it chose (ledge_piece)
+		int lp = ledge_pick[me];
+		vec3_t a0;
+		op_origin(&op.runs[lp].f[0], a0);
+		ledge_pick[me] = -1;
+		if (getenv("DN_OP"))    // LEDGE temporary
+			gi.dprintf("LEDGEPIECE %d c%d run %d climb %d\n", (int)level.framenum, me, lp, op.runs[lp].climb_t);
+		op_bot[me].run = lp;
+		fl_goal[me] = 15;
+		op_bot[me].t0 = level.framenum;
+		op_bot[me].lost = op_bot[me].resync = 0;
+		op_bot[me].approach = fabsf(a0[0] - self->s.origin[0]) > FL_START_XY / 2 || fabsf(a0[1] - self->s.origin[1]) > FL_START_XY / 2;
+		op_bot[me].approach_until = level.framenum + 2 * HZ;
+		self->bot.state = BOT_MOVE_STATE_NAV;
+		self->bot.goal_node = INVALID;
+		self->bot.node_list_count = 0;
+		return true;
+	}
 	if (late && hunt > 0)
 		hunt = 1;
 	// where it believes the enemy is (never where he is: km_targets)
@@ -4468,9 +4560,13 @@ static qboolean fl_choose(edict_t *self, int me)
 		if (getenv("DN_OP") && stood)   // OP temporary
 			gi.dprintf("FLNO %d c%d nopiece here %d near %d\n", (int)level.framenum, me, nc, nn);
 		op_bot[me].retry_at = level.framenum + FL_RETRY * HZ / 10;
+		fl_wait[me] = fl_why[me] = fl_pre[0] + fl_pre[1] == 0 ? 10 : nc + nn == 0 ? 11 : 12;
+		if (getenv("DN_OP"))    // FLWHY temporary
+			gi.dprintf("FLNONE %d c%d at %.0f %.0f %.0f pre %d %d post %d %d gnd %d speed %.0f\n", (int)level.framenum, me, self->s.origin[0], self->s.origin[1], self->s.origin[2], fl_pre[0], fl_pre[1], nc, nn, self->groundentity != NULL, speed);
 		return false;
 	}
 	op_bot[me].run = pick;
+	fl_goal[me] = 0;
 	if (getenv("DN_OP"))    // DIFF temporary
 		gi.dprintf("DIFF %d c%d %.2f dj %d fast %d skill %.1f wc %d/%d\n", (int)level.framenum, me, op.runs[pick].diff, op.runs[pick].dj, op.runs[pick].fast, self->bot.skill.overall, op.runs[pick].wc, op_wclass(self));
 	op_bot[me].t0 = level.framenum;
@@ -4860,13 +4956,16 @@ static qboolean op_active(edict_t *self, int me)
 	if (BOTLIB_BandageHold(self) && self->groundentity) {
 		if (op_bot[me].run >= 0)
 			op_let_go(self, me, "bandage");
+		fl_why[me] = 1;
 		return false;
 	}
 	if (op_bot[me].run < 0) {
 		if (lights_camera_action > 0)
 			op_choose(self, me);
-		else if (hurt_by_unseen(self) || dodge_on(self) || peek_on(self))
+		else if (hurt_by_unseen(self) || dodge_on(self) || peek_on(self)) {
+			fl_why[me] = 2;
 			return false;       // its own feet and view for the moment
+		}
 		else if (shy_try(self, me))
 			return true;
 		else
@@ -4954,9 +5053,19 @@ static qboolean op_active(edict_t *self, int me)
 	// go before the climb were "lost" or "gone" within a second of it.
 	// The track's clock is set back to where the bot is on it (2 s at most
 	// a piece), on the ground, before the jump
-	if (r->climb_t >= 0 && t >= r->climb_t - 15 && t <= r->climb_t && off > 32 && self->groundentity &&
+	/*
+	 * ...and behind him anywhere ("bot_opsync", 1; 3 s at most a piece).
+	 * Of 105 openings in three games 55 were let go "lost" or "gone", a
+	 * median 2.4-2.9 s in: 86% of those a body and more BEHIND him on his
+	 * own track (a median 96 units; 61% as far beside it, cutting the
+	 * bend he was round already), his hop chain at 485 u/s and the bot's
+	 * at 420 - and the bot library's paths after it ran a median 121.
+	 * Late on his route is still on his route.
+	 */
+	qboolean behind = off > 48 && op_bot[me].resync < 30 && gi.cvar("bot_opsync", "1", 0)->value > 0;
+	if (behind || (r->climb_t >= 0 && t >= r->climb_t - 15 && t <= r->climb_t && off > 32 && self->groundentity &&
 		op_bot[me].resync < 20 && gi.cvar("bot_climbsync", "1", 0)->value > 0 &&
-		(op_bot[me].resync < 4 || self->velocity[0] * self->velocity[0] + self->velocity[1] * self->velocity[1] > 50 * 50)) {
+		(op_bot[me].resync < 4 || self->velocity[0] * self->velocity[0] + self->velocity[1] * self->velocity[1] > 50 * 50))) {
 		// (not for one that is stopped - by a ladder's pole, two seconds)
 		int best = t;
 		float bd = off;
@@ -4972,6 +5081,8 @@ static qboolean op_active(edict_t *self, int me)
 			}
 		}
 		if (best < t && bd < off * 0.7f) {
+			if (getenv("DN_OP"))    // OP temporary
+				gi.dprintf("OPSYNC %d c%d run %d t %d to %d off %.0f to %.0f climb %d\n", (int)level.framenum, me, op_bot[me].run, t, best, off, bd, !behind);
 			op_bot[me].resync += t - best;
 			op_bot[me].t0 += (t - best) * HZ / 10;
 			t = best;
@@ -4983,8 +5094,14 @@ static qboolean op_active(edict_t *self, int me)
 			op_bot[me].lost = 0;
 		}
 	}
-	if (getenv("DN_OP"))    // OP temporary
-		gi.dprintf("OPF %d c%d run %d t %d off %.0f gnd %d rgnd %d speed %.0f\n", (int)level.framenum, me, op_bot[me].run, t, off, self->groundentity != NULL, r->f[t].flags & 1, VectorLength(tv(self->velocity[0], self->velocity[1], 0)));
+	if (getenv("DN_OP")) {  // OP temporary
+		vec3_t nx;
+		op_origin(&r->f[min(t + 1, r->n - 1)], nx);
+		float tx = nx[0] - r->f[t].o[0], ty = nx[1] - r->f[t].o[1], tl = sqrtf(tx * tx + ty * ty);
+		float ex = self->s.origin[0] - at[0], ey = self->s.origin[1] - at[1];
+		gi.dprintf("OPF %d c%d run %d t %d off %.0f gnd %d rgnd %d speed %.0f dz %.0f along %.0f lat %.0f pspeed %.0f\n", (int)level.framenum, me, op_bot[me].run, t, off, self->groundentity != NULL, r->f[t].flags & 1, VectorLength(tv(self->velocity[0], self->velocity[1], 0)),
+			self->s.origin[2] - at[2], tl > 1 ? (ex * tx + ey * ty) / tl : 0, tl > 1 ? (ex * ty - ey * tx) / tl : sqrtf(ex * ex + ey * ey), tl * 10);
+	}
 	if (off > OP_GONE) {
 		op_let_go(self, me, "gone");
 		op_climb_handoff(self, me, r, t);
@@ -5534,6 +5651,28 @@ void BOTLIB_OpeningRun(edict_t *self, bot_input_t *bi, usercmd_t *ucmd)
 			ucmd->upmove = SPEED_RUN;
 		else if (!(ft->flags & OPF_GROUND) && pk[2] > pt[2] + 4 && pk[2] - self->s.origin[2] > 4)
 			ucmd->upmove = SPEED_RUN;   // he was up in a hop already: catch it
+		else if (!(ft->flags & OPF_GROUND) && !(fk->flags & OPF_GROUND) && v[0] * v[0] + v[1] * v[1] > 320 * 320 &&
+			gi.cvar("bot_hopland", "1", 0)->value > 0) {
+			/*
+			 * Down at a hop chain's speed with him still in the air: up
+			 * again at once, as a player who holds his jump ("bot_hopland").
+			 * The hop through a landing is armed in the air, for a landing
+			 * inside the frame; one made on its last step, or out of step
+			 * with his, left the bot running under him - 606 u/s to 402 in
+			 * a tenth of a second of the floor's friction, and his track
+			 * lost for good. Only where he comes down level with it soon
+			 * (not his drop off a roof).
+			 */
+			for (int j = k; j < r->n && j <= k + 8; j++)
+				if (r->f[j].flags & OPF_GROUND) {
+					if (fabsf(r->f[j].o[2] - self->s.origin[2]) < 40) {
+						ucmd->upmove = SPEED_RUN;
+						if (getenv("DN_OP"))    // OP temporary
+							gi.dprintf("HOPLAND %d c%d t %d speed %.0f\n", (int)level.framenum, me, t, VectorLength(v));
+					}
+					break;
+				}
+		}
 	} else {
 		// in the air: the push nearest his velocity
 		keys = BOTLIB_BestPush(v, vd, false, wish);

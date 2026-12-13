@@ -7,6 +7,8 @@ int canFire(edict_t *ent);	// p_view.c
 double dn_prof[24];
 static double dn_now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1e3 + t.tv_nsec / 1e6; }
 #define PROF(i, stmt) do { double _t = dn_now(); stmt; dn_prof[i] += dn_now() - _t; } while (0)
+int BOTLIB_FlowWhy(int me);   // FLWHY temporary
+int BOTLIB_FlowGoal(int me);
 static qboolean bot_reacting[MAX_CLIENTS + 1];   // AIM temporary
 static float flick_fix_yaw[MAX_CLIENTS + 1];     // the view a sniper's flick left, for the turn limit's next frame
 static int flick_fix_at[MAX_CLIENTS + 1];
@@ -2048,10 +2050,10 @@ end_think:
 			PROF(14, BOTLIB_PlaceTick(self));
 			BOTLIB_ViewProbe(self);   // VIEW temporary
 		if (getenv("DN_POS") && self->health > 0 && self->solid != SOLID_NOT)    // POS temporary
-			gi.dprintf("POS %d c%d %.0f %.0f %.0f %.0f %d %d %d %d %d %d %.0f %.1f %.1f %d %d\n", (int)level.framenum, (int)(self - g_edicts), self->s.origin[0], self->s.origin[1], self->s.origin[2],
+			gi.dprintf("POS %d c%d %.0f %.0f %.0f %.0f %d %d %d %d %d %d %.0f %.1f %.1f %d %d %d %d %d %d\n", (int)level.framenum, (int)(self - g_edicts), self->s.origin[0], self->s.origin[1], self->s.origin[2],
 				sqrtf(self->velocity[0] * self->velocity[0] + self->velocity[1] * self->velocity[1]), BOTLIB_OpeningActive(self), self->bot.see_enemies, BOTLIB_FightActive(self),
 				(ucmd.buttons & BUTTON_ATTACK) != 0, self->bot.enemy_in_xhair, self->client->weaponstate, self->bot.enemy_dist,
-				SHORT2ANGLE(ucmd.angles[YAW]), SHORT2ANGLE(ucmd.angles[PITCH]), self->enemy ? (int)(self->enemy - g_edicts) : 0, BOTLIB_MoveActive(self));
+				SHORT2ANGLE(ucmd.angles[YAW]), SHORT2ANGLE(ucmd.angles[PITCH]), self->enemy ? (int)(self->enemy - g_edicts) : 0, BOTLIB_MoveActive(self), BOTLIB_FlowWhy(self - g_edicts), self->bot.state, self->bot.goal_node != INVALID, BOTLIB_FlowGoal(self - g_edicts));
 	if (getenv("DN_POS") && self->bot.see_enemies && self->enemy && self->health > 0 && self->solid != SOLID_NOT && team_round_going) {    // AIM temporary
 		vec3_t to, ang, fwd;
 		VectorSubtract(self->enemy->s.origin, self->s.origin, to);

@@ -1236,11 +1236,23 @@ static int op_trail(const mvp_demo_t *demo, const mvp_trail_t *t)
         end = t->count;
     if (t->kill_count && t->kills[0] < end)
         end = t->kills[0];
-    for (int i = MVP_ACTION_FRAMES; i < end; i++)
-        if (demo->samples[t->first + i].flags & MVP_SHOT) {
-            end = i;
-            break;
-        }
+    /*
+     * Not cut at his first shot ("nav_op_shot" 1: as before). Players fire
+     * at once - of 17959 openings in 64 demos the first shot is a median
+     * 1.1 s after ACTION!, 47% of them inside a second (an M4 down the
+     * street, running) - and run on: so cut, an opening was a median 254
+     * units of ground after ACTION!, and whole to 8 s or his death 1435.
+     * The bots had the players' speed for two seconds (median 266 u/s to
+     * their 250) and then 194 to their 251-261, handed to the bot
+     * library's paths (a median 121 u/s there, a third of it stood) with
+     * the route not run. A bot lets go of it for a man in sight as before.
+     */
+    if (gi.cvar("nav_op_shot", "0", 0)->value > 0)
+        for (int i = MVP_ACTION_FRAMES; i < end; i++)
+            if (demo->samples[t->first + i].flags & MVP_SHOT) {
+                end = i;
+                break;
+            }
     if (end < MVP_ACTION_FRAMES)
         return 0;
 
