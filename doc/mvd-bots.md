@@ -663,6 +663,24 @@ The jumps the players have a common run-up into are the ones the bots
 make already (84%); the ones they fail (58-68% of the doubles) have
 none. So the run-up's line is not what fails a jump: off.
 
+**Why the jumps fail** (`an/planfail.py`, 14 baseline games, 2918 jump
+moves ended). A plan found and flown to its end is made: 84% of the
+doubles with no common run-up, 92% of those with one, 96-98% of the
+singles. The failures are the other third of the moves: no plan found
+(15% of the no-run-up doubles, made 20%), never planned (10%, 14%), a
+plan come off of (13%, 48%). Of 525 searches of theirs that found
+nothing, 72% never reached the height (the best try a median 94 under
+the landing) and 239 were from the floor under a takeoff up on a box.
+And the failures are few jumps: 79 of 429 such jumps tried were never
+made, 243 tries of the 480 failed - each game learns them again, three
+failures each (mv_end's unlink lasts the map load).
+More nodes by the jumps (`an/takeoffs.py`): the learned takeoff is as
+far from the players' real ones for the jumps made 80% and up (a median
+52) as for the ones never made (37) - the averaging over a node pair is
+not what fails them. But 53% of the never-made have fewer than 3 real
+jumps like them in the demos, against 7%: pairs of an average takeoff
+and an average landing nobody jumped between.
+
 Temporary lines added: CURVE, HERECAND, PLANHERE, FLNONE, LEDGEPIECE, HOPLAND, OPSYNC, AHEAD, the
 OPF line's `dz along lat pspeed`, the POS line's three last fields
 (why no piece, the bot library's state, the goal's kind).
