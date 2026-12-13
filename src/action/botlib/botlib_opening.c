@@ -3016,6 +3016,17 @@ qboolean BOTLIB_OpenFireHold(edict_t *self)
 }
 
 static byte fl_goal[MAX_CLIENTS + 1];   // (tentative; defined with fl_why below)
+// he came at his climb hopping: off the ground within 0.6 s before its takeoff
+static qboolean op_hops_in(const op_run_t *r)
+{
+	if (r->climb_t < 0)
+		return false;
+	for (int j = max(r->climb_t - 6, 0); j < r->climb_t; j++)
+		if (!(r->f[j].flags & OPF_GROUND))
+			return true;
+	return false;
+}
+
 static qboolean op_play_on(edict_t *self, int me, const op_run_t *r, int t)
 {
 	if (self->health < op_bot[me].hp)
@@ -5105,6 +5116,14 @@ static qboolean op_active(edict_t *self, int me)
 	qboolean care = carev > 0;
 	if (care && r->climb_t >= 0 && t >= r->climb_t - 15 && t <= r->climb_t + 25)
 		behind = false;
+	// 5: ...but before his takeoff the clock is set back as anywhere, when
+	// he came at the climb hopping (in the air within 0.6 s before it): of
+	// 277 openings lost, 136 were about a climb, 39 of them before the
+	// takeoff a median 0.7 s - his hop chain at 650-800 u/s, the bot
+	// behind it with nothing to bring it back
+	if (carev >= 5 && r->climb_t >= 0 && t >= r->climb_t - 15 && t <= r->climb_t && off > 48 && op_bot[me].resync < 30 &&
+		gi.cvar("bot_opsync", "1", 0)->value > 0 && op_hops_in(r))
+		behind = true;
 	// 3: his run-up, then the jump planned - the climb handed to the nav
 	// graph before his takeoff, not after his jump has failed
 	if (carev >= 3 && carev < 4 && r->climb_t >= 0 && t >= r->climb_t - 4 && t <= r->climb_t && self->groundentity) {
@@ -5743,7 +5762,10 @@ void BOTLIB_OpeningRun(edict_t *self, bot_input_t *bi, usercmd_t *ucmd)
 			ucmd->upmove = SPEED_RUN;   // he was up in a hop already: catch it
 		else if (!(ft->flags & OPF_GROUND) && !(fk->flags & OPF_GROUND) && v[0] * v[0] + v[1] * v[1] > 320 * 320 &&
 			gi.cvar("bot_hopland", "1", 0)->value > 0 &&
-			!(r->climb_t >= 0 && t >= r->climb_t - 12 && t <= r->climb_t && gi.cvar("bot_climbcare", "4", 0)->value > 0)) {
+			!(r->climb_t >= 0 && t >= r->climb_t - 12 && t <= r->climb_t && gi.cvar("bot_climbcare", "4", 0)->value > 0 &&
+			  !(gi.cvar("bot_climbcare", "4", 0)->value >= 5 && op_hops_in(r)))) {
+			// (5: unless he hopped into the climb himself - then a bot that
+			// does not hop runs the last of it under him, 706 u/s to 479)
 			// (not in the second before his climb: a hop of its own there had
 			// the bot in the air at his takeoff, 30% of the climbs it failed)
 			/*

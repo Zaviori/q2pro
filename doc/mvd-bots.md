@@ -603,6 +603,20 @@ was gone in 55-83% - so mid-round a sighting costs a chain little.
   nothing (73 against 73) and is out again. Open.
 Not deployed.
 
+**The openings lost** (277 "lost"/"gone" in nine games, a median 3 s in):
+49% about a climb of his (53 of those 136 jumped into the ledge's face,
+28 came up short, 39 lost before the takeoff, a median 0.7 s; the bot in
+the air at his takeoff frame in half), 18% beside his track more than
+behind, 13% on another level (48 up or down - a gap he hopped over), 8%
+after running into something, 10% behind, 2% hung in the air. In an
+opening he comes at the climb in a hop chain at 650-800 u/s.
+`bot_climbcare` 5 (the landing hop and the clock set back kept on up to
+the takeoff where he hopped into the climb): lost and gone 41% of
+openings against 40%, nothing gained; in the code, off (4 the default).
+With everything since the morning the round's start is the players'
+by distance: ground run 10 s after ACTION! 2136-2178 (players 2217,
+2036 this morning), off the start spot 697-715 (694; 550).
+
 Temporary lines added: FLNONE, LEDGEPIECE, HOPLAND, OPSYNC, AHEAD, the
 OPF line's `dz along lat pspeed`, the POS line's three last fields
 (why no piece, the bot library's state, the goal's kind).
