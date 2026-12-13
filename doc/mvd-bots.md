@@ -575,6 +575,34 @@ go for a man in sight, 16 on the walk to their start): lost after the
 takeoff 13 of 113 against 18 of 99, at the ledge's height within 8 s
 90 of 211 against 78 of 191, the match the same. Not deployed.
 
+e510516a (`bot_climbcare` 4) is on the AWS server since 13 Dec, night
+(the library before it `gamearm64.so.bak-planrun-20261213`; 16 slow
+frames in 150 s, one over 50 ms).
+
+**Why pieces are let go** (an OPEND line is a chain's end: a piece that
+runs out takes the next without one). Mid-round chains: a man in sight
+57%, the walk to a start given up 9%, lost or gone 13%, a planned jump
+6%, no piece to go on with 7%. Openings: lost 26%, a push 21%, a man in
+sight 20%, their end 16%, gone 13%. The man in sight is the rule
+`bot_riflecrouch`: with an M4 or MP5, down and fight - and that is the
+players' way: their M4/MP5 firing frames are 72% crouched at a median
+106 u/s (the bots' 67% and 97). Of 1422 sightings that broke a piece
+34% lasted 0.3 s or less (a shot in 19% of those), 41% 0.4-1.0 s (72%),
+25% longer (92%), and the bot was on a piece again the frame the man
+was gone in 55-83% - so mid-round a sighting costs a chain little.
+- `bot_seegrace` 0.3: a sighting's first 0.3 s does not let go of the
+  round's opening or of a climb's piece (not when hit, or with him
+  within `bot_keepnear`). Ledge pieces let go for a man 12 of 92 against
+  21 of 90, openings 21% against 27%; the match and the climbs made the
+  same. For every piece (`bot_seegrace_all` 1) the match was 35% to 38
+  and the stops' score 0.76 to 0.86: off.
+- The walk to a piece's start given up after its 2 s (195 in six games):
+  3 ended within 48 of the start, 75 were to a start a step or more
+  above or below, 60 had no straight line to it any more, 48 stood.
+  Keeping walked-to starts within 20 of the bot's height changed
+  nothing (73 against 73) and is out again. Open.
+Not deployed.
+
 Temporary lines added: FLNONE, LEDGEPIECE, HOPLAND, OPSYNC, AHEAD, the
 OPF line's `dz along lat pspeed`, the POS line's three last fields
 (why no piece, the bot library's state, the goal's kind).

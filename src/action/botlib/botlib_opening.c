@@ -3015,6 +3015,7 @@ qboolean BOTLIB_OpenFireHold(edict_t *self)
 	return max > 0 && rds <= max * (1 - gi.cvar("bot_openmag", "0.5", 0)->value);
 }
 
+static byte fl_goal[MAX_CLIENTS + 1];   // (tentative; defined with fl_why below)
 static qboolean op_play_on(edict_t *self, int me, const op_run_t *r, int t)
 {
 	if (self->health < op_bot[me].hp)
@@ -3034,6 +3035,23 @@ static qboolean op_play_on(edict_t *self, int me, const op_run_t *r, int t)
 	if (!op_bot[me].seen_at) {
 		op_bot[me].seen_at = level.framenum;
 		op_bot[me].commit = random() < gi.cvar("bot_opencommit", "0.7", 0)->value;
+	}
+	/*
+	 * A sighting's first moment changes nothing ("bot_seegrace", 0.3 s):
+	 * of 1422 sightings that broke a piece 34% were over within 0.3 s, a
+	 * shot fired in 19% of those - a man crossing a gap - and the route,
+	 * the opening or the climb the piece was went with it (the next piece
+	 * is another). A player has not reacted by then either. Not when just
+	 * hit, or with him near (bot_keepnear).
+	 */
+	{
+		float grace = gi.cvar("bot_seegrace", "0.3", 0)->value;
+		// (a piece with somewhere to go - the round's opening, a climb's:
+		// for every piece the bots' stops read less like the players')
+		if (grace > 0 && (op_bot[me].run < op.nopen || fl_goal[me] == 15 || gi.cvar("bot_seegrace_all", "0", 0)->value > 0) &&
+			level.framenum - op_bot[me].seen_at < grace * HZ && level.framenum - op_bot[me].hurt_at >= HZ &&
+			!(self->enemy && self->enemy->inuse && Distance(self->s.origin, self->enemy->s.origin) < gi.cvar("bot_keepnear", "384", 0)->value))
+			return true;
 	}
 	// the round's opening, the way it chose at LIGHTS: run on to its end
 	// through a sighting, firing as it goes, with the chance
@@ -5000,6 +5018,9 @@ static qboolean op_active(edict_t *self, int me)
 		op_origin(&r->f[0], a0);
 		qboolean on = op_play_on(self, me, r, -100);
 		if (!on || level.framenum > op_bot[me].approach_until) {
+			if (on && getenv("DN_OP"))  // APPR temporary
+				gi.dprintf("APPREND %d c%d dx %.0f dy %.0f dz %.0f speed %.0f gnd %d walkable %d\n", (int)level.framenum, me, a0[0] - self->s.origin[0], a0[1] - self->s.origin[1], a0[2] - self->s.origin[2],
+					sqrtf(self->velocity[0] * self->velocity[0] + self->velocity[1] * self->velocity[1]), self->groundentity != NULL, fl_walkable(self, a0));
 			op_let_go(self, me, !on ? "enemy" : "approach");
 			return false;
 		}
