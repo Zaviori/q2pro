@@ -2088,6 +2088,8 @@ end_think:
 			// frame: the guard looks again there, before it goes
 			if (st > 0 && ucmd.upmove > 0 && self->groundentity && BOTLIB_FallGuard(self, &ucmd, true))
 				pulse = false;
+			if (st > 0)
+				BOTLIB_OpeningSubstep(self, &ucmd);     // a piece's keys, afresh for the step
 			// a planned jump: its own command for the step, keys and view
 			BOTLIB_MovePlanStep(self, &ucmd);
 			BOTLIB_BlindFireGate(self, &ucmd);     // a shot at a man out of sight: on the view it leaves on

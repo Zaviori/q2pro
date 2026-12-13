@@ -531,6 +531,15 @@ take off from his spot) 101 of 225, match 34% to 37; 3 (his run-up, the
 jump handed to the planner before his takeoff) 80 of 200, match 34%.
 Neither is better; both stay in the code, off. Not deployed.
 
+**The strafe chosen for each step of the frame** (`bot_substrafe` 1,
+`BOTLIB_OpeningSubstep`): a piece's keys are worked out again for each
+of the frame's 8 steps from the velocity the step before left; one
+direction was held for the tenth of a second. 3 x 480 s each: speed 0.87
+to 0.89, speed by place 0.70 to 0.72, stops 0.82 to 0.86; turn, path
+bend and the match (38%) the same. It does not make the climbs: at the
+ledge's height within 8 s 95 of 217 against 102 of 198, lost after the
+takeoff 28 of 119 against 30 of 112. Not deployed.
+
 Temporary lines added: FLNONE, LEDGEPIECE, HOPLAND, OPSYNC, AHEAD, the
 OPF line's `dz along lat pspeed`, the POS line's three last fields
 (why no piece, the bot library's state, the goal's kind).

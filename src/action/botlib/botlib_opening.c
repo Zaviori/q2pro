@@ -5163,11 +5163,16 @@ static qboolean op_active(edict_t *self, int me)
 // the angle that gains most, in the air or on the ground (where at a
 // fine enough step it beats the friction - players run 370 that way),
 // falls out of it.
+static qboolean bp_one;     // one step of the frame's, not all of them (BOTLIB_OpeningSubstep)
+static struct { int frame; vec3_t vd; qboolean still; } op_sub[MAX_CLIENTS + 1];
+
 float BOTLIB_BestPush(const vec3_t v, const vec3_t vd, qboolean ground, vec3_t wish)
 {
 	cvar_t *subs = gi.cvar("bot_substeps", "8", 0);
 	int steps = subs->value >= 1 ? (int)subs->value : 1;
 	float dt = 1.0f / HZ / steps;
+	if (bp_one)
+		steps = 1;
 	float best = 1e18f, keys = 0;
 	float want = sqrtf(vd[0] * vd[0] + vd[1] * vd[1]);
 	float mags[2] = { 300, want < 300 ? want : 300 };
@@ -5675,6 +5680,9 @@ void BOTLIB_OpeningRun(edict_t *self, bot_input_t *bi, usercmd_t *ucmd)
 	}
 	VectorSet(v, self->velocity[0], self->velocity[1], 0);
 	float want = VectorLength(vd);
+	op_sub[me].frame = level.framenum;
+	VectorCopy(vd, op_sub[me].vd);
+	op_sub[me].still = want < 15;
 
 	ucmd->forwardmove = ucmd->sidemove = ucmd->upmove = 0;
 	if (self->groundentity) {
@@ -5731,6 +5739,32 @@ void BOTLIB_OpeningRun(edict_t *self, bot_input_t *bi, usercmd_t *ucmd)
 		ucmd->upmove = -SPEED_RUN;
 
 	vec3_t angles = { 0, bi->viewangles[YAW], 0 }, forward, right;
+	AngleVectors(angles, forward, right, NULL);
+	ucmd->forwardmove = keys * DotProduct(wish, forward);
+	ucmd->sidemove = keys * DotProduct(wish, right);
+}
+
+/*
+ * The keys of a piece chosen afresh for each step of the frame
+ * ("bot_substrafe", 1), from the velocity the step before left: a player
+ * turns his strafe through a tenth of a second, the bot held one
+ * direction for all of it - and came to his takeoffs at 300-310 u/s to
+ * his 351, under the ledge his jump made. The step's own best push
+ * toward the same velocity wanted (BOTLIB_BestPush, one step of it).
+ */
+void BOTLIB_OpeningSubstep(edict_t *self, usercmd_t *ucmd)
+{
+	int me = self - g_edicts;
+	if (me < 1 || me > MAX_CLIENTS || op_sub[me].frame != level.framenum || op_bot[me].run < 0 || op_bot[me].approach || op_bot[me].lad ||
+		gi.cvar("bot_substrafe", "1", 0)->value <= 0)
+		return;
+	if (self->groundentity && op_sub[me].still)
+		return;
+	vec3_t v = { self->velocity[0], self->velocity[1], 0 }, wish;
+	bp_one = true;
+	float keys = BOTLIB_BestPush(v, op_sub[me].vd, self->groundentity != NULL, wish);
+	bp_one = false;
+	vec3_t angles = { 0, SHORT2ANGLE(ucmd->angles[YAW] + self->client->ps.pmove.delta_angles[YAW]), 0 }, forward, right;
 	AngleVectors(angles, forward, right, NULL);
 	ucmd->forwardmove = keys * DotProduct(wish, forward);
 	ucmd->sidemove = keys * DotProduct(wish, right);
