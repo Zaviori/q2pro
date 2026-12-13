@@ -540,6 +540,26 @@ bend and the match (38%) the same. It does not make the climbs: at the
 ledge's height within 8 s 95 of 217 against 102 of 198, lost after the
 takeoff 28 of 119 against 30 of 112. Not deployed.
 
+b007ecd3 (`bot_substrafe`) is on the AWS server since 13 Dec, late (the
+library before it `gamearm64.so.bak-substrafe-20261213`; 19 slow frames
+in 150 s, one over 50 ms).
+
+**The failed climbs, traced** (98 ledge pieces lost after the takeoff in
+twelve games): 56% jumped and flew into the ledge's face (the speed gone
+in one frame, a median 6 frames after his takeoff), 19% jumped and came
+up short with no wall hit, 7% never left the ground, 7% stood at the
+takeoff under 60 u/s (blocked on the way), 8% other. Of the 55 at the
+face the bot left the ground in his frame (40 of them) and the frame
+before the hit was a median 32 units UNDER him (85% by 10 or more) and
+24 behind, at 385 u/s to his 341: not late and not slow - his climb has
+a second jump in it (up off a box or the edge while still rising) and
+the bot, a body off his line, does not touch what he touched. Two
+pieces (41167, 41168) are 13 of the 55. The keys cannot replay that; a
+plan can (`mv_search`). Next: at his takeoff start the learned move
+whose takeoff and landing are his (by place, not by the path's nodes),
+planned from where the bot stands - variant 3 went by the nav path and
+its approach, and lost more than it made.
+
 Temporary lines added: FLNONE, LEDGEPIECE, HOPLAND, OPSYNC, AHEAD, the
 OPF line's `dz along lat pspeed`, the POS line's three last fields
 (why no piece, the bot library's state, the goal's kind).
