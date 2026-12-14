@@ -925,6 +925,26 @@ degrees a frame (`an/srcturn.py`), the plans 11, and a piece's replayed
 frames are themselves busier than the players' average (6.8: the bots
 are on a route where a player would stand). Next: the fight's aim.
 
+## 14 Dec 2026: rooftops
+
+The second map tried. The files are made the same way as gangsta's, from
+the 64 newest full rooftops demos on the laptop:
+
+    q2proded ... +map rooftops +sv nav_demos 64 save +sv nav_routes 64
+    sdump demos/*.mvd2 > players.txt
+    an/pretake.py rooftops.moves players.txt out   (then out replaces the moves)
+    an/tracks.py rooftops.moves players.txt rooftops.tracks
+
+1709 nodes, 1370 jumps (544 double), 300 ladders, 4096 openings, tracks
+for 1240 jumps. A server on 6f3e1e15 needs the tracks in the old format
+(that commit's `tracks.py`). Local games (4 of 5 minutes, 4 against 4)
+ran without a crash, but the bots fall to their death: 21-29 falls a
+game of 9-10 rounds, about a third of all lives. Nothing has been tuned
+for the map. On the AWS server since 09:26 UTC: `map rooftops` in
+`server.cfg` and the map list of `config/action.ini` (backups
+`.bak-20261214`; the nav files of 10 Dec in
+`bots/nav-bak-rooftops-20261214`). 68 slow frames in 150 s, bots only.
+
 ## Measuring
 
 `tools/botmatch/` (scripts carry the scratch paths of the session that
