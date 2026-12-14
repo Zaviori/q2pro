@@ -749,7 +749,76 @@ across.
   drilled one's - a median 724 from its takeoff; and the hint arrays
   freed in mv_rate, a heap fault 37 s into every game.)
 
-Temporary lines added: DRILL, PAD*, BOXLEG, CURVE, HERECAND, PLANHERE, FLNONE, LEDGEPIECE, HOPLAND, OPSYNC, AHEAD, the
+## 14 Dec 2026: the players' tracks
+
+What the jumps with no plan were (`an/jtrace.py`: the players' own
+tracks through a learned jump, out of the demos): not what the planner
+was looking for. A learned jump is a takeoff and a landing, and its plan
+a straight run-up down the line between them, one jump, a flight at the
+landing. The players come at it round a bend 30-200 units off that
+line; the busiest "double jump" of the map (435 players, 106 up) starts
+31 under its recorded takeoff; and the high ones (130-150 up) are a
+jump met by a 28-high lip 0.11-0.14 s later - the second jump only adds
+to the first's rise while that is still under 180 u/s
+(PM_CatagorizePosition), a window of some 10 units of run-up at 300.
+Tripling the search budget changed nothing (no plan in 20% of the tries
+against 22%).
+
+- **Tracks** (`bot_tracks` 1; `<map>.tracks` from `an/tracks.py`: for
+  each learned jump one real track, the 1.6 s to the landing, the one
+  nearest the others' - 1836 of gangsta's 2005 jumps): the plan runs
+  along the track's points from where the bot is (`mv_track_plan`). The
+  run with no jump first (a stair); else every step of the run within
+  `bot_track_span` (48) of where the player left the floor is a takeoff
+  tried, each flown three ways (along his flight, at the landing, along
+  his flight strafed) with the jump pressed again whenever it is free.
+  `bot_track_budget` (6000) player-movement steps a search,
+  `bot_track_tries` (4) searches a jump. A track with two jumps in it
+  (box, then ledge) is planned a jump at a time.
+- **A takeoff that holds a step either side** (`bot_track_robust` 1): a
+  plan found is flown again from the steps before and after; one that
+  works only to the step is kept as a fallback.
+- **The replay made exact** (`bot_plansnap` 2). The plan is stepped with
+  the view along the push; the bot looks elsewhere and the keys were
+  turned under that view as whole numbers under 400: a tenth of a
+  degree, an eighth of a unit off the plan somewhere in 80% of plans,
+  and a lip met a step late - 35% of the high jumps' plans came off,
+  made 63% against 98% flown clean. Now the keys are 23170 along the
+  push, shared by the view's angle, the forward share over the cosine
+  of a third of the pitch (the movement's forward is the view's; its
+  right is level - that alone put nine diagonal plans in ten off). 15%
+  of plans differ anywhere. (1: the view turned to the nearest 45
+  degrees off the push, whole keys - as exact, but the view swung with
+  every strafe, turn score 0.85 against 0.89.)
+- **Openings: every jump of the piece planned along the piece**
+  (`bot_climbcare` 7; 6: climbs only; `bot_climbplans` 3 searches a
+  jump). 4 handed the first climb to the nearest learned jump and let
+  the piece go. Now the piece's own frames are the track
+  (`BOTLIB_TrackPlan`), a hop chain to where he is down for good, and
+  the piece's clock is set to his landing when the plan ends there.
+- **The piece's keys by looking ahead** (`bot_opmpc` 2, `bot_mpc_h` 4;
+  `BOTLIB_TrackFollow`): each frame the player movement is stepped from
+  the bot's real state over the next 4 frames of his track for each way
+  of jumping (none; from each step of the frame on, held; at that step
+  once), steered step by step at where he was, and the nearest gives
+  the frame's commands. 1: half the takeoff steps and 3 frames; 0: the
+  old keys. Frames over 15 ms went from 2% to 4% of frames, nine games
+  at once on six cores.
+- **Both were off through LIGHTS-CAMERA-ACTION** - the planner's old
+  guard - which is when the openings are run. Taken out for these two.
+- **No push out of an opening** (`bot_openpush` 0): 31% of openings were
+  let go for a team push the half second ACTION! came.
+
+The drill (4 games of 14 bots, 420 s), before and now: double jumps
+made 75% -> 84-86%; 120-150 up 67% -> 85-86%; over 150 up 48-58% ->
+71-82%; jumps made under half the time 29-34 of ~270 -> 11-12.
+Normal play (5 games): doubles made 71-73% -> 82-87%, singles 75-81%
+-> 82-84%, time in failed doubles 5.8-6.4% -> 2.2%; openings played to
+the end 17% -> 38-40%, lost or gone 34-41% -> 20-24%, still on the
+player's route 8 s in 15% -> 41-43% (`an/opmatch.py`, `an/oplost.py`).
+The match score did not move (33-41% either way).
+
+Temporary lines added: TRACKPLAN, PLANDIFF, OPCLIMB, MPC, DRILL, PAD*, BOXLEG, CURVE, HERECAND, PLANHERE, FLNONE, LEDGEPIECE, HOPLAND, OPSYNC, AHEAD, the
 OPF line's `dz along lat pspeed`, the POS line's three last fields
 (why no piece, the bot library's state, the goal's kind).
 

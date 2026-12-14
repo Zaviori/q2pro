@@ -1762,6 +1762,26 @@ qboolean BOTLIB_FallGuard(edict_t *ent, usercmd_t *ucmd, qboolean jumping)
 static short mv_plan_snap(int me, const mv_cmd_t *c, float want_yaw, float pitch, usercmd_t *ucmd)
 {
 	static signed char last_k[MAX_CLIENTS + 1];
+	if (gi.cvar("bot_plansnap", "2", 0)->value >= 2) {
+		/*
+		 * 2: the wanted view itself, and the keys as fine as a command
+		 * holds - 23170 along the push, shared between forward and side by
+		 * the view's angle off it, the forward share over the cosine of a
+		 * third of the pitch (the movement's forward is the view's and
+		 * shorter by that; its right is level). 1/23000 of rounding where
+		 * whole keys under 400 had 1/400. The eighths of 1 moved the view
+		 * with every swing of a strafed flight's push.
+		 */
+		short vy = ANGLE2SHORT(want_yaw);
+		float t = DEG2RAD(SHORT2ANGLE((short)(c->yaw - vy)));
+		if (pitch > 180)
+			pitch -= 360;
+		float cp = cosf(DEG2RAD(Q_clipf(pitch, -89, 89) / 3));
+		float mag = c->fwd >= 300 ? 23170.0f : (float)c->fwd;
+		ucmd->forwardmove = (short)lrintf(Q_clipf(mag * cosf(t) / cp, -32000, 32000));
+		ucmd->sidemove = (short)lrintf(-mag * sinf(t));
+		return vy;
+	}
 	float off = anglemod(want_yaw - SHORT2ANGLE(c->yaw) + 180) - 180;
 	int k = (int)lrintf(off / 45);
 	if (mv_plan[me].idx > 1 && fabsf(off - last_k[me] * 45) < 30)
@@ -1833,7 +1853,7 @@ qboolean BOTLIB_MovePlanStep(edict_t *ent, usercmd_t *ucmd)
 	ucmd->upmove = c->up;
 	short yaw = c->yaw;
 	float pitch = 0;
-	qboolean snap = gi.cvar("bot_plansnap", "1", 0)->value > 0 && c->side == 0 && c->fwd >= 0;
+	qboolean snap = gi.cvar("bot_plansnap", "2", 0)->value > 0 && c->side == 0 && c->fwd >= 0;
 	if (mv_plan[me].free && snap && mv_plan[me].n > mv_plan_steps()) {
 		// the caller's view, to the eighth nearest it
 		short vy = ucmd->angles[YAW] + ent->client->ps.pmove.delta_angles[YAW];
@@ -2039,7 +2059,10 @@ static int mv_track_at(edict_t *ent, const mv_track_t *tk, float near, float *di
 static qboolean mv_track_takeoff(const mv_track_t *tk, int k)
 {
 	// (the low point before a rise: the floor, or a hop's bounce between two samples)
-	return k >= 0 && k < tk->n - 1 && tk->p[k + 1][2] - tk->p[k][2] > 8 && (k == 0 || tk->p[k][2] - tk->p[k - 1][2] <= 6);
+	// (the first tenth of a jump is 8 up if it began at the sample, less if after it: 5, with more to come)
+	if (k < 0 || k >= tk->n - 1 || tk->p[k + 1][2] - tk->p[k][2] < 5 || (k > 0 && tk->p[k][2] - tk->p[k - 1][2] > 4))
+		return false;
+	return tk->p[k + 1][2] - tk->p[k][2] > 8 || (k + 2 < tk->n && tk->p[k + 2][2] - tk->p[k][2] > 14);
 }
 
 static int mv_track_jump_k(const mv_track_t *tk)
