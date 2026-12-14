@@ -57,6 +57,7 @@ typedef struct {
 typedef struct {
 	int     n;
 	int     jk1;        // its last takeoff's point + 1, where the caller knows it (0: found by the heights)
+	int     maxsteps;   // a plan no longer than this from the takeoff on (0: any) - his own time and a quarter
 	float   p[MV_TRACK_N][3];
 } mv_track_t;
 
@@ -2026,7 +2027,7 @@ static int mv_track_at(edict_t *ent, const mv_track_t *tk, float near, float *di
 	int best = -1;
 	float bd = near;
 	for (int k = 0; k < tk->n - 3; k++) {
-		if (fabsf(tk->p[k][2] - ent->s.origin[2]) > 24)
+		if (fabsf(tk->p[k][2] - ent->s.origin[2]) > (ent->groundentity ? 24 : 56))
 			continue;
 		float d = mv_dist_xy(ent->s.origin, tk->p[k]);
 		if (d < bd) {
@@ -2133,6 +2134,7 @@ static qboolean mv_track_plan(edict_t *ent, int me, const mv_track_t *tk, const 
 	// the run, no jump in it
 	int t = s0 + 1;
 	int airs = 0;
+	qboolean landed = ent->groundentity != NULL;     // (come at it in the air, a hop before his takeoff: down first)
 	for (n = 0; n < MV_PLAN_MAX - 60; n++) {
 		vec3_t o = { pm.s.origin[0] * 0.125f, pm.s.origin[1] * 0.125f, pm.s.origin[2] * 0.125f };
 		while (t < tk->n - 1) {
@@ -2175,8 +2177,10 @@ static qboolean mv_track_plan(edict_t *ent, int me, const mv_track_t *tk, const 
 			}
 			break;
 		}
-		airs = pm.groundentity ? 0 : airs + 1;
-		if (e[2] < zmin - 48 || airs > 12 || (t >= tk->n - 1 && mv_dist_xy(e, goal) < 24) || (jk >= 0 && t > jk + 3 && n > kc + 16 && kc >= 0))
+		if (pm.groundentity)
+			landed = true;
+		airs = pm.groundentity || !landed ? 0 : airs + 1;
+		if (e[2] < zmin - 48 || airs > 12 || n > 150 || (t >= tk->n - 1 && mv_dist_xy(e, goal) < 24) || (jk >= 0 && t > jk + 3 && n > kc + 16 && kc >= 0))
 			break;
 	}
 
@@ -2217,7 +2221,7 @@ static qboolean mv_track_plan(edict_t *ent, int me, const mv_track_t *tk, const 
 					int ft = max(pt[kk], jk + 1);
 					qboolean got = false;
 					n = kk;
-					for (int st = 0; n < MV_PLAN_MAX - 50 && st < 110; st++, n++) {
+					for (int st = 0; n < MV_PLAN_MAX - 50 && st < (tk->maxsteps > 0 ? min(tk->maxsteps, 200) : 110); st++, n++) {
 						vec3_t o = { pm.s.origin[0] * 0.125f, pm.s.origin[1] * 0.125f, pm.s.origin[2] * 0.125f };
 						while (ft < tk->n - 1) {
 							const float *c = tk->p[ft], *nx = tk->p[ft + 1];
@@ -2359,6 +2363,7 @@ static qboolean mv_track_plan_staged(edict_t *ent, int me, const mv_track_t *tk,
 		sub = *tk;
 		sub.n = l + 2;
 		sub.jk1 = 0;
+		sub.maxsteps = 0;
 		*staged = true;
 		return mv_track_plan(ent, me, &sub, tk->p[l], false, logmove);
 	}
@@ -2371,11 +2376,11 @@ static qboolean mv_track_plan_staged(edict_t *ent, int me, const mv_track_t *tk,
  * with no learned jump about it: the plan's keys under the caller's view.
  * pts: a tenth of a second apart, the last on the landing.
  */
-qboolean BOTLIB_TrackPlan(edict_t *ent, const float (*pts)[3], int n, int takeoff, int logid)
+qboolean BOTLIB_TrackPlan(edict_t *ent, const float (*pts)[3], int n, int takeoff, int frames, int logid)
 {
 	static mv_track_t tk;
 	int me = ent - g_edicts;
-	if (me < 1 || me > MAX_CLIENTS || n < 4 || mv_bot[me].move >= 0 || (mv_plan[me].on && mv_plan[me].n > mv_plan_steps()) || !ent->groundentity ||
+	if (me < 1 || me > MAX_CLIENTS || n < 4 || mv_bot[me].move >= 0 || (mv_plan[me].on && mv_plan[me].n > mv_plan_steps()) ||
 		ent->client->leg_damage || ent->client->ps.pmove.pm_type != PM_NORMAL || !BOTLIB_RealKeys(ent))
 		return false;
 	if (n > MV_TRACK_N) {
@@ -2385,6 +2390,7 @@ qboolean BOTLIB_TrackPlan(edict_t *ent, const float (*pts)[3], int n, int takeof
 	}
 	tk.n = n;
 	tk.jk1 = takeoff >= 0 ? takeoff + 1 : 0;
+	tk.maxsteps = frames > 0 ? (frames * 5 / 4 + 2) * mv_plan_steps() : 0;
 	memcpy(tk.p, pts, sizeof(float) * 3 * n);
 	if (!mv_track_plan(ent, me, &tk, tk.p[n - 1], false, logid))
 		return false;

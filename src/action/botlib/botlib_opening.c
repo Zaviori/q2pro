@@ -5163,7 +5163,7 @@ static qboolean op_active(edict_t *self, int me)
 			return true;
 		}
 	}
-	if (carev >= 6 && self->groundentity && !BOTLIB_PlanOn(self)) {
+	if (carev >= 6 && (self->groundentity || carev >= 7) && !BOTLIB_PlanOn(self)) {
 		// his next takeoff for a climb, within 0.6 s (7: for any jump - a
 		// hop chain to where he is down for good, 2.4 s of it at most)
 		int k = -1, j = -1;
@@ -5212,7 +5212,7 @@ static qboolean op_active(edict_t *self, int me)
 			}
 			op_bot[me].plan_k = k + op_bot[me].run * 1000;
 			op_bot[me].plan_tries++;
-			if (BOTLIB_TrackPlan(self, (const float (*)[3])pts, n, k - max(t - 2, 0), -op_bot[me].run - 1)) {
+			if (BOTLIB_TrackPlan(self, (const float (*)[3])pts, n, k - max(t - 2, 0), j - min(t, k), -op_bot[me].run - 1)) {
 				op_bot[me].plan_j = j;
 				return true;
 			}
