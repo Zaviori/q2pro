@@ -119,6 +119,7 @@ static struct {
 	qboolean    on, tried;
 	qboolean    stage1;     // the plan only puts it up on the box: the jump planned from there
 	qboolean    off_noted;
+	float       look;       // the view wanted over the plan, turned at a mouse's rate (the view shown is its eighth)
 	qboolean    free;       // no learned jump's: a caller's track (the view is the caller's)
 } mv_plan[MAX_CLIENTS + 1];
 
@@ -1743,6 +1744,53 @@ qboolean BOTLIB_FallGuard(edict_t *ent, usercmd_t *ucmd, qboolean jumping)
 	return true;
 }
 
+/*
+ * The plan's keys under a view ("bot_plansnap", 1). The plan is stepped
+ * with the view along the push; the bot looks elsewhere - at the landing,
+ * where the players looked, where his track's player did - and the keys
+ * were turned under that view as fractions of forward and side. Rounded
+ * to whole numbers that is a tenth of a degree off the planned push, an
+ * eighth of a unit off the planned place somewhere in four plans of five
+ * - and a lip met a step late: of the high jumps' track plans 35% came
+ * off, the height going wrong 0.15 s and more after the takeoff, and
+ * were made 63% against 98% flown clean. So the view is the wanted one
+ * turned to the nearest 45 degrees off the push, where the keys are
+ * whole - forward, forward and a side, a side - as a player's are: the
+ * push is the planned one to the float's last digits, and the view at
+ * most 22 off where it would look (it keeps its eighth until 30 off).
+ */
+static short mv_plan_snap(int me, const mv_cmd_t *c, float want_yaw, float pitch, usercmd_t *ucmd)
+{
+	static signed char last_k[MAX_CLIENTS + 1];
+	float off = anglemod(want_yaw - SHORT2ANGLE(c->yaw) + 180) - 180;
+	int k = (int)lrintf(off / 45);
+	if (mv_plan[me].idx > 1 && fabsf(off - last_k[me] * 45) < 30)
+		k = last_k[me];
+	last_k[me] = (signed char)k;
+	// (side is to the right; the view turned left by 45k, the push is right of it by as much)
+	static const signed char kf[8] = { 1, 1, 0, -1, -1, -1, 0, 1 }, ks[8] = { 0, 1, 1, 1, 0, -1, -1, -1 };
+	int q = ((k % 8) + 8) % 8;
+	float mag = sqrtf((float)c->fwd * c->fwd + (float)c->side * c->side);
+	float m = (kf[q] && ks[q]) ? mag * 0.70710678f : mag;
+	ucmd->forwardmove = (short)lrintf(kf[q] * m);
+	ucmd->sidemove = (short)lrintf(ks[q] * m);
+	if (kf[q] && ks[q] && mag >= 300) {
+		// forward and a side under a view that looks up or down: the
+		// movement's forward is the view's, a third of its pitch still in
+		// it and shorter by that cosine, its right is level - 45 degrees
+		// of keys are not 45 of push (0.4 degrees out at a pitch of 30,
+		// and nine plans in ten an eighth off again). The forward key
+		// that much harder, and both as large as a command holds, so the
+		// rounding is 1/23000: the speed is capped at the run's either way
+		if (pitch > 180)
+			pitch -= 360;
+		float cp = cosf(DEG2RAD(Q_clipf(pitch, -89, 89) / 3));
+		ucmd->forwardmove = (short)lrintf(kf[q] * 23170.0f / cp);
+		ucmd->sidemove = (short)(ks[q] * 23170);
+	}
+	return (short)(c->yaw + k * 8192);
+}
+
 // The planned command for this movement step, if a plan runs
 qboolean BOTLIB_MovePlanStep(edict_t *ent, usercmd_t *ucmd)
 {
@@ -1785,6 +1833,15 @@ qboolean BOTLIB_MovePlanStep(edict_t *ent, usercmd_t *ucmd)
 	ucmd->upmove = c->up;
 	short yaw = c->yaw;
 	float pitch = 0;
+	qboolean snap = gi.cvar("bot_plansnap", "1", 0)->value > 0 && c->side == 0 && c->fwd >= 0;
+	if (mv_plan[me].free && snap && mv_plan[me].n > mv_plan_steps()) {
+		// the caller's view, to the eighth nearest it
+		short vy = ucmd->angles[YAW] + ent->client->ps.pmove.delta_angles[YAW];
+		yaw = mv_plan_snap(me, c, SHORT2ANGLE(vy), SHORT2ANGLE((short)(ucmd->angles[PITCH] + ent->client->ps.pmove.delta_angles[PITCH])), ucmd);
+		ucmd->angles[YAW] = yaw - ent->client->ps.pmove.delta_angles[YAW];
+		ent->bot.bi.viewangles[YAW] = SHORT2ANGLE(yaw);
+		return true;
+	}
 	if (mv_plan[me].free) {
 		// the caller's view (the player's own, of the piece), the keys turned under it
 		short vy = ucmd->angles[YAW] + ent->client->ps.pmove.delta_angles[YAW];
@@ -1811,12 +1868,20 @@ qboolean BOTLIB_MovePlanStep(edict_t *ent, usercmd_t *ucmd)
 			want = bear + Q_clipf(anglemod(want - bear + 180) - 180, -cone, cone);
 		}
 		float lim = c->msec * 0.45f;
-		yaw = ANGLE2SHORT(anglemod(was + Q_clipf(anglemod(want - was + 180) - 180, -lim, lim)));
-		float t = DEG2RAD(SHORT2ANGLE((short)(c->yaw - yaw)));
-		// (side is to the right: the yaw's turn the other way)
-		float fwd = c->fwd * cosf(t) + c->side * sinf(t), side = c->side * cosf(t) - c->fwd * sinf(t);
-		ucmd->forwardmove = (short)lrintf(fwd);
-		ucmd->sidemove = (short)lrintf(side);
+		if (snap) {
+			// (the wanted view itself turned no faster than before: the eighth follows it)
+			if (!i)
+				mv_plan[me].look = was;
+			mv_plan[me].look = anglemod(mv_plan[me].look + Q_clipf(anglemod(want - mv_plan[me].look + 180) - 180, -lim, lim));
+			yaw = mv_plan_snap(me, c, mv_plan[me].look, pitch, ucmd);
+		} else {
+			yaw = ANGLE2SHORT(anglemod(was + Q_clipf(anglemod(want - was + 180) - 180, -lim, lim)));
+			float t = DEG2RAD(SHORT2ANGLE((short)(c->yaw - yaw)));
+			// (side is to the right: the yaw's turn the other way)
+			float fwd = c->fwd * cosf(t) + c->side * sinf(t), side = c->side * cosf(t) - c->fwd * sinf(t);
+			ucmd->forwardmove = (short)lrintf(fwd);
+			ucmd->sidemove = (short)lrintf(side);
+		}
 	}
 	ucmd->angles[YAW] = yaw - ent->client->ps.pmove.delta_angles[YAW];
 	ucmd->angles[PITCH] = ANGLE2SHORT(pitch) - ent->client->ps.pmove.delta_angles[PITCH];
@@ -1974,7 +2039,7 @@ static int mv_track_at(edict_t *ent, const mv_track_t *tk, float near, float *di
 static qboolean mv_track_takeoff(const mv_track_t *tk, int k)
 {
 	// (the low point before a rise: the floor, or a hop's bounce between two samples)
-	return k >= 0 && k < tk->n - 1 && tk->p[k + 1][2] - tk->p[k][2] > 8 && (k == 0 || tk->p[k][2] - tk->p[k - 1][2] <= 2);
+	return k >= 0 && k < tk->n - 1 && tk->p[k + 1][2] - tk->p[k][2] > 8 && (k == 0 || tk->p[k][2] - tk->p[k - 1][2] <= 6);
 }
 
 static int mv_track_jump_k(const mv_track_t *tk)
