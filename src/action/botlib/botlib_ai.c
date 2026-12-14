@@ -52,6 +52,174 @@ static float aim_err_now(edict_t *self)
 }
 static qboolean BOTLIB_Reacting(edict_t *e) { int m = e - g_edicts; return m >= 1 && m <= MAX_CLIENTS && bot_reacting[m]; }
 
+/*
+ * The hand ("bot_hand", 1). Every view the bot wants - a man, the
+ * players' look from a place, a piece's own, a jump's - went out at its
+ * own rate, most of them whole within a frame: half the bots' turns of
+ * 10-45 degrees were one frame long (the players' 2-13%), a turn of
+ * 20-45 had 0.7 of itself in its first frame (the players' 0.2, their
+ * fastest frame half of it), and so 16% of frames turned 20 degrees and
+ * more against 6% (14 Dec 2026, 64 demos). A hand on a mouse gets a turn
+ * going and settles into its end: of what is left to turn "bot_hand_gain"
+ * (0.8) a frame, and no more than the frame before plus "bot_hand_a0"
+ * (3) degrees plus "bot_hand_a1" (0.35) of what is left; the last
+ * "bot_hand_fin" (8) degrees "bot_hand_tail" (0.3) of them a frame - 30
+ * degrees go 13, 13, then 1 or 2 a frame, 130 go 48, 66, 13 and the
+ * settling. What the wanted view moves by itself, steadily
+ * ("bot_hand_ff", 12 degrees a frame at most, the same way as the frame
+ * before), is followed whole: a man walking past. A piece's own view is
+ * a player's hand already: his turn of the frame is followed whole
+ * (BOTLIB_HandOwn). At rest it stays until the view wanted is
+ * "bot_hand_hold" (3) degrees off. Pitch the same. A man in sight or
+ * heard: x "bot_hand_see" (1.3); under skill 10 slower. The players'
+ * histogram of turns is not reached by it (0.86-0.88 of it shared, 0.89
+ * before): the bots ask for half as much turning again as the players
+ * do, 8 degrees a frame to 5.6, and a hand slow enough to hide that
+ * (the fit: a turn 0.3 degrees a frame faster each frame) is no hand.
+ */
+static struct {
+	int     at, want_at;        // the frame the view was noted in, the frame a view was last asked
+	float   yaw, pitch;         // the view sent
+	float   ry, rp;             // its turn that frame
+	float   wy, wp, dwy, dwp;   // the view asked, and its own move
+} hand[MAX_CLIENTS + 1];
+
+static int hand_own_at[MAX_CLIENTS + 1];
+static float hand_own_dy[MAX_CLIENTS + 1], hand_own_dp[MAX_CLIENTS + 1];
+
+// The view asked this frame is a player's own (a piece's), and this is
+// how far he turned it in the frame: that much is followed whole,
+// whatever its size - shaped again, a turn of his one frame long took
+// three (a piece's frames with the view still 16%, his 27%). What the
+// bot's view is off his besides is turned as any other.
+void BOTLIB_HandOwn(edict_t *ent, float dyaw, float dpitch)
+{
+	int me = ent - g_edicts;
+	if (me >= 1 && me <= MAX_CLIENTS) {
+		hand_own_at[me] = level.framenum;
+		hand_own_dy[me] = dyaw;
+		hand_own_dp[me] = dpitch;
+	}
+}
+
+static float hand_axis(float d, float dw, float *pdw, float rate, float gain, float a0, float a1, float ffmax, float fin, float tail)
+{
+	float ff = ffmax >= 400 ? dw : (fabsf(dw) <= ffmax && dw * *pdw >= 0) ? dw : 0;
+	*pdw = dw;
+	float r = d - ff, ar = fabsf(r), s;
+	if (ar < fin)
+		s = max(ar * tail, min(ar, 0.4f));      // settling on it: the last degrees a part a frame
+	else {
+		float same = r * rate > 0 ? fabsf(rate) : 0;
+		s = min(gain * ar, same + a0 + a1 * ar);
+		if (s < 1)
+			s = 1;
+	}
+	return ff + (r > 0 ? s : -s);
+}
+
+qboolean BOTLIB_HandOn(void)
+{
+	static cvar_t *bot_hand;
+	if (!bot_hand)
+		bot_hand = gi.cvar("bot_hand", "1", 0);
+	return bot_hand->value > 0;
+}
+
+// The view this frame on the way to the wanted one. hold: not turned at all.
+void BOTLIB_HandTurn(edict_t *ent, float want_yaw, float want_pitch, qboolean hold, float *yaw, float *pitch)
+{
+	static cvar_t *gain, *a0, *a1, *ff, *see, *rest, *fin, *tail;
+	int me = ent - g_edicts;
+	if (!gain) {
+		gain = gi.cvar("bot_hand_gain", "0.8", 0);
+		fin = gi.cvar("bot_hand_fin", "8", 0);
+		tail = gi.cvar("bot_hand_tail", "0.3", 0);
+		a0 = gi.cvar("bot_hand_a0", "3", 0);
+		a1 = gi.cvar("bot_hand_a1", "0.35", 0);
+		ff = gi.cvar("bot_hand_ff", "12", 0);
+		see = gi.cvar("bot_hand_see", "1.3", 0);
+		rest = gi.cvar("bot_hand_hold", "3", 0);
+	}
+	if (want_pitch > 180)
+		want_pitch -= 360;
+	if (me < 1 || me > MAX_CLIENTS) {
+		*yaw = want_yaw;
+		*pitch = want_pitch;
+		return;
+	}
+	if (hand[me].at != level.framenum - 1) {
+		hand[me].yaw = ent->client->v_angle[YAW];
+		hand[me].pitch = ent->client->v_angle[PITCH];
+		hand[me].ry = hand[me].rp = 0;
+	}
+	if (hand[me].pitch > 180)
+		hand[me].pitch -= 360;
+	float dwy = 0, dwp = 0;
+	if (hand[me].want_at == level.framenum - 1) {
+		dwy = anglemod(want_yaw - hand[me].wy + 180) - 180;
+		dwp = want_pitch - hand[me].wp;
+	} else
+		hand[me].dwy = hand[me].dwp = 0;
+	hand[me].want_at = level.framenum;
+	hand[me].wy = want_yaw;
+	hand[me].wp = want_pitch;
+	if (getenv("DN_HAND"))      // HAND temporary
+		gi.dprintf("HAND %d c%d want %.1f %.1f was %.1f %.1f own %d %.1f %.1f see %d hold %d k %.2f\n", (int)level.framenum, me, want_yaw, want_pitch, hand[me].yaw, hand[me].pitch,
+			hand_own_at[me] == level.framenum, hand_own_dy[me], hand_own_dp[me], ent->bot.see_enemies || BOTLIB_HeardNow(ent), hold, 0.6f + 0.04f * Q_clipf(BOTLIB_SkillLevel(ent), 0, 10));
+	if (hold) {
+		*yaw = hand[me].yaw;
+		*pitch = hand[me].pitch;
+		hand[me].dwy = hand[me].dwp = 0;
+		return;
+	}
+	float sk = BOTLIB_SkillLevel(ent), k = 0.6f + 0.04f * Q_clipf(sk, 0, 10);
+	if (ent->bot.see_enemies || BOTLIB_HeardNow(ent))
+		k *= see->value;
+	float g = Q_clipf(gain->value * k, 0.05f, 1);
+	float dy = anglemod(want_yaw - hand[me].yaw + 180) - 180, dp = want_pitch - hand[me].pitch;
+	float ffm = hand_own_at[me] == level.framenum ? 400 : ff->value;
+	if (hand_own_at[me] == level.framenum) {
+		dwy = hand_own_dy[me];
+		dwp = hand_own_dp[me];
+	}
+	// a hand at rest stays there until the view wanted is "bot_hand_hold"
+	// (3) degrees off, a third of that with a man in sight: the players'
+	// view is still in 28% of frames, a man in sight or none, and then
+	// moved - the bots' crept after every drift of what they looked at
+	// (still in 21%). Not a player's own view: that has his rests in it.
+	if (hand_own_at[me] != level.framenum && fabsf(hand[me].ry) < 0.3f && fabsf(hand[me].rp) < 0.3f) {
+		float h = rest->value * (ent->bot.see_enemies ? 0.33f : 1);
+		if (fabsf(dy) < h && fabsf(dp) < h) {
+			*yaw = hand[me].yaw;
+			*pitch = hand[me].pitch;
+			hand[me].dwy = hand[me].dwp = 0;
+			return;
+		}
+	}
+	*yaw = anglemod(hand[me].yaw + hand_axis(dy, dwy, &hand[me].dwy, hand[me].ry, g, a0->value * k, a1->value * k, ffm, fin->value, tail->value));
+	*pitch = hand[me].pitch + hand_axis(dp, dwp, &hand[me].dwp, hand[me].rp, g, a0->value * k, a1->value * k, ffm, fin->value, tail->value);
+}
+
+// The view the frame ended on, whoever turned it
+static void hand_note(edict_t *ent)
+{
+	int me = ent - g_edicts;
+	if (me < 1 || me > MAX_CLIENTS)
+		return;
+	float y = ent->client->v_angle[YAW], p = ent->client->v_angle[PITCH];
+	if (p > 180)
+		p -= 360;
+	if (hand[me].at == level.framenum - 1) {
+		hand[me].ry = anglemod(y - hand[me].yaw + 180) - 180;
+		hand[me].rp = p - hand[me].pitch;
+	} else
+		hand[me].ry = hand[me].rp = 0;
+	hand[me].yaw = y;
+	hand[me].pitch = p;
+	hand[me].at = level.framenum;
+}
+
 // a sniper rifle in hand, through the scope
 static qboolean bot_sniper_zoomed(edict_t *ent)
 {
@@ -1293,6 +1461,34 @@ void BOTLIB_BotInputToUserCommand(edict_t* ent, bot_input_t* bi, usercmd_t* ucmd
 			sent_yaw[me] = bi->viewangles[YAW];
 			sent_at[me] = level.framenum + 1;
 		}
+		if (me >= 1 && me <= MAX_CLIENTS && BOTLIB_HandOn() && !special_move && !BOTLIB_LadderOn(ent)) {
+			// the hand: yaw and pitch on their way to the wanted view
+			float want = bi->viewangles[YAW], y, p;
+			BOTLIB_HandTurn(ent, want, bi->viewangles[PITCH], reacting, &y, &p);
+			if (y != want) {
+				// the keys turned back by as much: the same push in the world
+				vec3_t a0 = { 0, want, 0 }, a1 = { 0, y, 0 }, f0, r0, f1, r1, wish;
+				AngleVectors(a0, f0, r0, NULL);
+				AngleVectors(a1, f1, r1, NULL);
+				for (int i = 0; i < 3; i++)
+					wish[i] = f0[i] * ucmd->forwardmove + r0[i] * ucmd->sidemove;
+				float fm = DotProduct(wish, f1), sm = DotProduct(wish, r1);
+				float big = max(fabsf(fm), fabsf(sm));
+				if (big > SPEED_RUN) {
+					fm *= SPEED_RUN / big;
+					sm *= SPEED_RUN / big;
+				}
+				ucmd->forwardmove = fm;
+				ucmd->sidemove = sm;
+			}
+			bi->viewangles[YAW] = y;
+			bi->viewangles[PITCH] = p;
+			ucmd->angles[YAW] = ANGLE2SHORT(y);
+			ucmd->angles[PITCH] = ANGLE2SHORT(p);
+			last_turn[me] = 0;
+			sent_yaw[me] = y;
+			sent_at[me] = level.framenum + 1;
+		} else
 		if (me >= 1 && me <= MAX_CLIENTS && gi.cvar("bot_turnlimit", "1", 0)->value > 0 && !special_move && !BOTLIB_LadderOn(ent)) {
 			// (a jump or ladder of the players' turns its own view, rate-limited: eased
 			// again it missed its run-up - single jumps made 36%, not 56%)
@@ -2108,6 +2304,7 @@ end_think:
 		self->enemy->client->weapon->typeNum == SNIPER_NUM && self->client->weapon->typeNum != SNIPER_NUM && Distance(self->s.origin, self->enemy->s.origin) > 800)
 		gi.dprintf("SHYFIRE %d c%d t%d c%d dist %.0f see %d leg %d far %d\n", (int)level.framenum, (int)(self - g_edicts), self->client->resp.team, (int)(self->enemy - g_edicts),
 			Distance(self->s.origin, self->enemy->s.origin), self->bot.see_enemies, self->client->leg_damage, BOTLIB_SniperFar(self, self->enemy));
+	hand_note(self);
 	self->nextthink = level.framenum + 1; //(game.framerate / BOT_FPS);
 }
 

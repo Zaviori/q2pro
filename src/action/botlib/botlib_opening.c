@@ -2374,11 +2374,15 @@ void BOTLIB_LookField(edict_t *self, bot_input_t *bi, usercmd_t *ucmd)
 		lf_bot[me].turning = fabsf(dy) > 4 || fabsf(dp) > 4;
 	// (to steps it hears: round at once, as a player turns to them - the
 	// turn limit after shapes it; the field's view, half the way a frame)
+	if (BOTLIB_HandOn()) {
+		// (the hand turns it: the whole of it asked, from the view asked before)
+	} else {
 	float ycap = heard ? 90 : 30;
 	dy *= heard ? 0.8f : bot_lookfield->value * 0.5f;
 	dp *= 0.5f;
 	dy = dy > ycap ? ycap : dy < -ycap ? -ycap : dy;
 	dp = dp > 10 ? 10 : dp < -10 ? -10 : dp;
+	}
 	float new_yaw = anglemod(yaw + dy), new_pitch = pitch + dp;
 
 	// the keys turned back by as much: the same push in the world
@@ -5757,6 +5761,7 @@ void BOTLIB_OpeningRun(edict_t *self, bot_input_t *bi, usercmd_t *ucmd)
 	// the view, as his - but the last piece of a flank looks where the
 	// enemy was, turned to as a mouse turns
 	vec3_t hear_ang;
+	float lk[8] = { 0 };    // LOOKSRC temporary
 	if (self->bot.see_enemies && self->enemy) {
 		// an opening kept through a fight: the bot library's aim stays,
 		// the feet are his (the keys are worked out from the view below)
@@ -5795,31 +5800,65 @@ void BOTLIB_OpeningRun(edict_t *self, bot_input_t *bi, usercmd_t *ucmd)
 		}
 		op_bot[me].view_dyaw *= 0.55f;
 		op_bot[me].view_dpitch *= 0.55f;
+		if (BOTLIB_HandOn())
+			op_bot[me].view_dyaw = op_bot[me].view_dpitch = 0;      // (the hand turns it on to his)
 		bi->viewangles[YAW] = anglemod(fk->yaw * 0.1f + op_bot[me].view_dyaw);
 		bi->viewangles[PITCH] = fk->pitch * 0.1f + op_bot[me].view_dpitch;
+		lk[0] = bi->viewangles[YAW]; lk[1] = bi->viewangles[PITCH];    // LOOKSRC temporary
 		// turned part way to where the enemy comes from this round: his
 		// view was for wherever they came from in his
+		// ("bot_opview", 2: his own view, whole. The two turns below
+		// took it over 10 degrees off his in six frames of ten each - the
+		// view sent was within 10 of his in 24% of a piece's frames and
+		// over 30 off in half, and looked down 5 degrees and more in 31%
+		// where his did in 47%. 1: his view in a piece of a round with
+		// the enemy where it is now, which is where he was looking out
+		// for them; still toward a man known of. 0: as before.)
 		vec3_t threat;
 		float tw;
-		if (tv_view(self, threat, &tw)) {
+		int opview = (int)gi.cvar("bot_opview", "2", 0)->value;
+		if (getenv("DN_OPV") && self->client && self->client->resp.team != atoi(getenv("DN_OPV")))    // A/B temporary: only this team
+			opview = 0;
+		qboolean his_side = r->side >= 0 && r->side == op_side_now(self);
+		if (!(opview >= 2 || (opview == 1 && his_side)) && tv_view(self, threat, &tw)) {
 			vec3_t va = { bi->viewangles[PITCH], bi->viewangles[YAW], 0 };
 			tv_mix(va, threat, tw);
 			bi->viewangles[YAW] = anglemod(va[YAW]);
 			bi->viewangles[PITCH] = va[PITCH];
 		}
+		lk[2] = bi->viewangles[YAW]; lk[3] = bi->viewangles[PITCH];
 		// and toward a man heard or lost from sight lately (km_look)
 		vec3_t known;
 		float kw;
-		if (km_look(self, known, &kw)) {
+		if (opview < 2 && km_look(self, known, &kw)) {
 			vec3_t va = { bi->viewangles[PITCH], bi->viewangles[YAW], 0 };
 			tv_mix(va, known, kw);
 			bi->viewangles[YAW] = anglemod(va[YAW]);
 			bi->viewangles[PITCH] = va[PITCH];
 		}
 	}
-	if (op_bot[me].view_src != 5)
+	lk[4] = bi->viewangles[YAW]; lk[5] = bi->viewangles[PITCH];
+	if (op_bot[me].view_src == 1) {
+		// his own turn this frame: the frame before of the same piece
+		static struct { int run, k, at; } ow[MAX_CLIENTS + 1];
+		float hy = 0, hp = 0;
+		if (ow[me].at == level.framenum - 1 && ow[me].run == op_bot[me].run && ow[me].k == k - 1 && k >= 1) {
+			hy = anglemod((fk->yaw - r->f[k - 1].yaw) * 0.1f + 180) - 180;
+			hp = (fk->pitch - r->f[k - 1].pitch) * 0.1f;
+		}
+		ow[me].at = level.framenum;
+		ow[me].run = op_bot[me].run;
+		ow[me].k = k;
+		BOTLIB_HandOwn(self, hy, hp);
+	}
+	// (his own view, whole: at a wall where his was - one frame in ten, as the players' are)
+	if (op_bot[me].view_src != 5 && !(op_bot[me].view_src == 1 && gi.cvar("bot_opview", "2", 0)->value >= 2 && !(getenv("DN_OPV") && self->client && self->client->resp.team != atoi(getenv("DN_OPV")))))
 		BOTLIB_ViewOffWall(self, bi, NULL);
+	lk[6] = bi->viewangles[YAW]; lk[7] = bi->viewangles[PITCH];
 	BOTLIB_ViewWatch(self, bi, NULL);
+	if (getenv("DN_OP"))    // LOOKSRC temporary
+		gi.dprintf("LOOKSRC %d c%d src %d side %d his %.0f %.0f blend %.0f %.0f way %.0f %.0f known %.0f %.0f wall %.0f %.0f watch %.0f %.0f\n", (int)level.framenum, me, op_bot[me].view_src, r->side >= 0 && r->side == op_side_now(self),
+			fk->yaw * 0.1f, fk->pitch * 0.1f, lk[0], lk[1], lk[2], lk[3], lk[4], lk[5], lk[6], lk[7], bi->viewangles[YAW], bi->viewangles[PITCH]);
 	ucmd->angles[YAW] = ANGLE2SHORT(bi->viewangles[YAW]);
 	ucmd->angles[PITCH] = ANGLE2SHORT(bi->viewangles[PITCH]);
 

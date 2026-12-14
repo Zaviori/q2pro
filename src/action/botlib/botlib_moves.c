@@ -59,6 +59,8 @@ typedef struct {
 	int     jk1;        // its last takeoff's point + 1, where the caller knows it (0: found by the heights)
 	int     maxsteps;   // a plan no longer than this from the takeoff on (0: any) - his own time and a quarter
 	float   p[MV_TRACK_N][3];
+	float   v[MV_TRACK_N][2];   // his view there: yaw, pitch (hasv)
+	qboolean hasv;
 } mv_track_t;
 
 typedef struct mv_pad_s {
@@ -466,6 +468,16 @@ static void mv_view_ent(edict_t *ent, bot_input_t *bi, usercmd_t *ucmd, float ya
 	if (ent && ent->client && gi.cvar("bot_moveview", "1", 0)->value > 0) {
 		bi->viewangles[YAW] = ent->client->v_angle[YAW];
 		bi->viewangles[PITCH] = ent->client->v_angle[PITCH];
+	}
+	if (ent && ent->client && BOTLIB_HandOn()) {
+		// the hand turns it
+		float y, p;
+		BOTLIB_HandTurn(ent, yaw, pitch, false, &y, &p);
+		bi->viewangles[YAW] = y;
+		bi->viewangles[PITCH] = p;
+		ucmd->angles[YAW] = ANGLE2SHORT(y);
+		ucmd->angles[PITCH] = ANGLE2SHORT(p);
+		return;
 	}
 	float dy = anglemod(yaw - bi->viewangles[YAW] + 180) - 180;
 	float p0 = bi->viewangles[PITCH] > 180 ? bi->viewangles[PITCH] - 360 : bi->viewangles[PITCH];
@@ -1889,7 +1901,32 @@ qboolean BOTLIB_MovePlanStep(edict_t *ent, usercmd_t *ucmd)
 			want = bear + Q_clipf(anglemod(want - bear + 180) - 180, -cone, cone);
 		}
 		float lim = c->msec * 0.45f;
-		if (snap) {
+		if (BOTLIB_HandOn()) {
+			// the hand's turn for the frame, spread over its steps
+			static struct { int at, j; float y0, p0, y1, p1; } hf[MAX_CLIENTS + 1];
+			if (hf[me].at != level.framenum) {
+				hf[me].at = level.framenum;
+				hf[me].j = 0;
+				hf[me].y0 = was;
+				hf[me].p0 = wasp;
+				BOTLIB_HandTurn(ent, want, wp, false, &hf[me].y1, &hf[me].p1);
+				// (from the view the frame began on, whatever the hand had noted)
+				hf[me].y0 = anglemod(hf[me].y1 - Q_clipf(anglemod(hf[me].y1 - was + 180) - 180, -90, 90));
+			}
+			float f = Q_clipf((hf[me].j + 1) / (float)mv_plan_steps(), 0, 1);
+			hf[me].j++;
+			float look = anglemod(hf[me].y0 + (anglemod(hf[me].y1 - hf[me].y0 + 180) - 180) * f);
+			pitch = hf[me].p0 + (hf[me].p1 - hf[me].p0) * f;
+			mv_plan[me].look = look;
+			if (snap)
+				yaw = mv_plan_snap(me, c, look, pitch, ucmd);
+			else {
+				yaw = ANGLE2SHORT(look);
+				float t = DEG2RAD(SHORT2ANGLE((short)(c->yaw - yaw)));
+				ucmd->forwardmove = (short)lrintf(c->fwd * cosf(t) + c->side * sinf(t));
+				ucmd->sidemove = (short)lrintf(c->side * cosf(t) - c->fwd * sinf(t));
+			}
+		} else if (snap) {
 			// (the wanted view itself turned no faster than before: the eighth follows it)
 			if (!i)
 				mv_plan[me].look = was;
@@ -1933,6 +1970,29 @@ static float mv_look(edict_t *ent, const bot_move_t *m, float was, float *pitch)
 		want = mv_yaw_to(ent->s.origin, m->b);
 		if (gi.cvar("bot_jumpfield", "1", 0)->value > 0)
 			*pitch = Q_clipf(-RAD2DEG(atan2f(m->b[2] + 22 - (ent->s.origin[2] + ent->viewheight), mv_dist_xy(ent->s.origin, m->b))), -35, 35);
+	}
+	// "bot_trackview" (1): where the track's own player looked from the
+	// point of it nearest - through the run-up and the flight his eyes
+	// were down on the lip and the landing (5 degrees and more down in
+	// 47% of the players' frames in the air, the bots' 23%: theirs were
+	// up at the landing's top)
+	int mi = m - mv.moves;
+	if (mv.tracks && mi >= 0 && mi < mv.count && mv.tracks[mi].n && mv.tracks[mi].hasv && gi.cvar("bot_trackview", "1", 0)->value > 0) {
+		const mv_track_t *tk = &mv.tracks[mi];
+		int best = -1;
+		float bd = 96 * 96;
+		for (int k = 0; k < tk->n; k++) {
+			float dx = tk->p[k][0] - ent->s.origin[0], dy = tk->p[k][1] - ent->s.origin[1], dz = tk->p[k][2] - ent->s.origin[2];
+			float dd = dx * dx + dy * dy + dz * dz;
+			if (dd < bd) {
+				bd = dd;
+				best = k;
+			}
+		}
+		if (best >= 0) {
+			*pitch = tk->v[best][1];
+			return tk->v[best][0];
+		}
 	}
 	if (gi.cvar("bot_jumpfield", "1", 0)->value > 0) {
 		vec3_t d = { m->b[0] - m->a[0], m->b[1] - m->a[1], 0 };
@@ -1997,6 +2057,10 @@ static void mv_tracks_load(void)
 		char *q = line;
 		if (line[0] == '/')
 			continue;
+		// (v: each point with his view after it, yaw and pitch)
+		qboolean views = line[0] == 'v';
+		if (views)
+			q++;
 		int from = strtol(q, &q, 10), to = strtol(q, &q, 10), tn = strtol(q, &q, 10);
 		if (tn < 4 || tn > MV_TRACK_N || from < 0 || to < 0 || from >= numnodes || to >= numnodes)
 			continue;
@@ -2011,8 +2075,13 @@ static void mv_tracks_load(void)
 				break;
 			mv.tracks[i].p[k][1] = strtof(e, &q);
 			mv.tracks[i].p[k][2] = strtof(q, &q);
+			if (views) {
+				mv.tracks[i].v[k][0] = strtof(q, &q);
+				mv.tracks[i].v[k][1] = strtof(q, &q);
+			}
 		}
 		if (k == tn) {
+			mv.tracks[i].hasv = views;
 			mv.tracks[i].n = tn;
 			n++;
 		}

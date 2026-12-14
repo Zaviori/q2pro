@@ -446,6 +446,9 @@ typedef struct {
 qboolean BOTLIB_MovePlanStep(edict_t *ent, usercmd_t *ucmd);
 qboolean BOTLIB_DrillOn(void);
 qboolean BOTLIB_TrackPlan(edict_t *ent, const float (*pts)[3], int n, int takeoff, int frames, int logid);
+qboolean BOTLIB_HandOn(void);
+void BOTLIB_HandOwn(edict_t *ent, float dyaw, float dpitch);
+void BOTLIB_HandTurn(edict_t *ent, float want_yaw, float want_pitch, qboolean hold, float *yaw, float *pitch);
 qboolean BOTLIB_PlanOn(edict_t *ent);
 qboolean BOTLIB_TrackFollow(edict_t *ent, const float (*pts)[3], int n, qboolean duck);
 qboolean BOTLIB_PlanFree(edict_t *ent);

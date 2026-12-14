@@ -848,6 +848,83 @@ OPF line's `dz along lat pspeed`, the POS line's three last fields
 - Open: the temporary debug lines (see Measuring) are still in the code;
   only gangsta has been worked on.
 
+## 14 Dec 2026, later: turning and pitch
+
+Deployed first: 6f3e1e15 to the AWS server at 03:46 UTC with
+`gangsta.tracks` (the library before it `gamearm64.so.bak-tracks-20261214`;
+150 s of bots: 67 slow frames, 24 over 25 ms, worst 63 ms, the map load
+425 ms - 24 slow frames before it). Everything below is local, after it.
+
+**What was wrong** (`an/look.py`, `an/ep2.py`, `an/lookmode.py`, bots
+against the 64 demos, from ACTION!):
+
+- 15% of the bots' frames turned 20 degrees and more, the players' 6%;
+  the turn went back on itself in 28-32% of turning frames, theirs 12%.
+- The shape of a turn: half the bots' turns of 10-45 degrees were one
+  frame long (the players' 2-13%). A player's turn of 20-45 has 0.2 of
+  itself in its first frame and half in its fastest, three frames long.
+- Pitch: the players look 5 degrees and more down in 43% of frames, the
+  bots in 27%; the bots looked 10 and more up in 11%, the players in 4%.
+- A piece's view was not its player's (`an/looksrc.py`, the LOOKSRC
+  line): the turn toward the enemy's way in took it over 10 degrees off
+  his in 59% of frames, the turn toward a man known of in 57%, the turn
+  off a wall in 18% - sent within 10 degrees of his in 24% of a piece's
+  frames, over 30 off in half, down 5+ in 31% where he was in 47%.
+
+**What changed:**
+
+- `bot_opview` (2): on a piece the view is its player's own, whole - no
+  turn toward the enemy's way in, toward a man known of, or off a wall
+  (his was at a wall one frame in ten, as the players' are). 1: only in
+  a piece of a round with the enemy where it is now, and still toward a
+  man known of. 0: as before. Steps heard and a man in sight still take
+  the view. `DN_OPV=<team>`: that team only (A/B, temporary).
+- `bot_hand` (1): one hand turns every view - the general one
+  (the old turn limit's place), the players' look from a place, a jump's
+  run-up and its plan. `bot_hand_gain` 0.8 of what is left a frame, no
+  faster than the frame before plus `bot_hand_a0` 3 plus `bot_hand_a1`
+  0.35 of what is left, the last `bot_hand_fin` 8 degrees
+  `bot_hand_tail` 0.3 a frame, `bot_hand_ff` 12 (a steady move of the
+  wanted view followed whole), `bot_hand_hold` 3 (at rest until that far
+  off), `bot_hand_see` 1.3 (a man in sight). A piece's own view passes
+  with its player's turn of the frame whole (`BOTLIB_HandOwn`).
+- `bot_trackview` (1): over a learned jump the view is where the track's
+  own player looked from the nearest point of it. `<map>.tracks` lines
+  now begin `v` and carry yaw and pitch after each point (`an/tracks.py`;
+  the old lines still load, without views; the scratch set is `nav_tv`).
+
+**Result** (4 games each, all three on against all off; players' halves
+against each other in brackets):
+
+| | off | on |
+| --- | --- | --- |
+| a piece's view within 10 degrees of its player's | 23% | 100% |
+| ... down 5+ where he was in 44-46% | 28% | 46% |
+| pitch shared | 0.79 | 0.85 (0.98) |
+| pitch change a frame shared | 0.88 | 0.93 |
+| look by place / with the way | 0.59 / 0.40 | 0.62 / 0.43 (0.65 / 0.50) |
+| move vs look | 0.88 | 0.92 (0.98) |
+| turn / fight turn shared | 0.89 / 0.87 | 0.90 / 0.89 (0.99) |
+| frames turning 20+ | 15% | 12% (players 6%) |
+| turns back on itself | 32% | 25% (players 12%) |
+| a 20-45 turn one frame long | 37% | 17-21% (players 2-4%) |
+| MATCH | 35% | 41% |
+
+Jumps: doubles made 81% against 83%, singles 80% against 87% (190 and
+171 jumps: within two errors of each other, but the same way in three
+runs of four - the run-up turned by a slower hand may cost a few).
+
+**Not reached: the turn histogram.** The bots ask for half as much
+turning again as the players (8.3 degrees a frame to 5.6; under 3 in 46%
+of frames, the players' 59%). Replayed through the hand with other
+numbers (`an/handfit.py`, on the HAND lines of `DN_HAND=1`), the only
+hand that reaches the players' histogram (0.97) is one that gains 0.3
+degrees a frame of speed each frame - it never gets to what it is asked,
+which is no hand. The asking is the fault: in a fight the aim asks 12
+degrees a frame (`an/srcturn.py`), the plans 11, and a piece's replayed
+frames are themselves busier than the players' average (6.8: the bots
+are on a route where a player would stand). Next: the fight's aim.
+
 ## Measuring
 
 `tools/botmatch/` (scripts carry the scratch paths of the session that

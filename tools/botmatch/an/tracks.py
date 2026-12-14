@@ -13,11 +13,11 @@ R=collections.defaultdict(list)
 T=collections.defaultdict(list)
 for l in open(sys.argv[2]):
     a=l.split()
-    if len(a)>=5: T[a[0]].append((int(a[1]),float(a[2]),float(a[3]),float(a[4])))
+    if len(a)>=7: T[a[0]].append((int(a[1]),float(a[2]),float(a[3]),float(a[4]),float(a[6]),float(a[5])))
 for tr in T.values():
     n=len(tr); i=N-1; skip={}
     while i<n:
-        f,x,y,z=tr[i]
+        f,x,y,z=tr[i][:4]
         if tr[i-N+1][0]==f-N+1:
             for gx in(-1,0,1):
                 for gy in(-1,0,1):
@@ -31,12 +31,12 @@ for tr in T.values():
                             if k and abs(tr[i][3]-tr[i-1][3])<6:
                                 R[j].append([p[1:] for p in seg]); skip[j]=i
         i+=1
-out=open(sys.argv[3],'w'); out.write('// the players\' tracks through the jumps: from to n, then x y z a tenth of a second apart, the last on the landing\n')
+out=open(sys.argv[3],'w'); out.write('// the tracks of the players through the jumps: v from to n, then x y z and the yaw and pitch of his view a tenth of a second apart, the last on the landing\n')
 n=0; st=collections.Counter()
 for j,v in R.items():
     if len(v)<3: continue
-    def far(c): return sum(sum(math.dist(c[k],o[k]) for k in range(N)) for o in v)
+    def far(c): return sum(sum(math.dist(c[k][:3],o[k][:3]) for k in range(N)) for o in v)
     c=min(v,key=far)
     rise=max(p[2] for p in c)-min(p[2] for p in c)
-    out.write('%s %s %d %s\n'%(mv[j][1],mv[j][2],N,' '.join('%.1f %.1f %.1f'%tuple(p) for p in c))); n+=1
+    out.write('v %s %s %d %s\n'%(mv[j][1],mv[j][2],N,' '.join('%.1f %.1f %.1f %.1f %.1f'%tuple(p) for p in c))); n+=1
 print('tracks for',n,'of',len(AB),'jumps')
