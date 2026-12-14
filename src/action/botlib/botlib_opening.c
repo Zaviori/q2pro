@@ -5020,7 +5020,13 @@ static qboolean op_active(edict_t *self, int me)
 			return false;
 	}
 
-	if (!op_bot[me].lad && !op_bot[me].push_from && op_push(self, me) && !self->bot.see_enemies && !(op_bot[me].plan_n && shy_of(self))) {
+	// (not out of an opening, "bot_openpush" 0: the round's first run is a
+	// player's own from that spawn, his whole way to where he went - and
+	// half of the openings still on his route 4 s in were let go within
+	// the next second, 31% of all for a push called the moment ACTION!
+	// came. An opening is played out, or ends on what the bot meets)
+	if (!op_bot[me].lad && !op_bot[me].push_from && !(op_bot[me].run >= 0 && op_bot[me].run < op.nopen && !op_bot[me].approach && gi.cvar("bot_openpush", "0", 0)->value <= 0) &&
+		op_push(self, me) && !self->bot.see_enemies && !(op_bot[me].plan_n && shy_of(self))) {
 		op_let_go(self, me, "push");    // holding or wandering: go now
 		op_bot[me].retry_at = 0;
 		return false;
