@@ -517,6 +517,15 @@ scr_chathud_y::
     counted in pixels from the screen edge. Negative values align graph to the bottom
     edge of the screen intead of the top edge. Default value is -64.
 
+scr_ghud_names::
+    Draws the player's name over each team indicator arrow the game sends
+    (spectators, and teammates on servers that show them). Default value is 1.
+
+scr_ghud_loadout::
+    Adds the held weapon's icon and a health bar to the arrow overlay. Health
+    is read from the spectator nameplates; ammo is shown for the chased player
+    only. Default value is 1.
+
 ch_health::
     Enables dynamic crosshair coloring based on the health statistic seen in
     the player's HUD.  Default value is 0 (use static color).

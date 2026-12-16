@@ -55,6 +55,7 @@ static struct {
     qhandle_t   backtile_pic;
 
     qhandle_t   net_pic;
+    qhandle_t   weapon_pics[10];   // by vwep index, for the arrow overlay
     qhandle_t   font_pic;
 
     int			hud_x, hud_y;
@@ -128,6 +129,9 @@ static cvar_t   *ch_x;
 static cvar_t   *ch_y;
 
 static cvar_t   *scr_hit_marker_time;
+
+static cvar_t   *scr_ghud_names;
+static cvar_t   *scr_ghud_loadout;
 
 static cvar_t   *ch_hide_while_zoomed;
 
@@ -1450,6 +1454,16 @@ void SCR_RegisterMedia(void)
     scr.net_pic = R_RegisterPic("net");
     scr.hit_marker_pic = R_RegisterImage("marker", IT_PIC, IF_PERMANENT | IF_OPTIONAL);
 
+#ifdef AQTION_EXTENSION
+    // the held weapon over the team arrows, by vwep index
+    static const char *const weapon_pics[10] = {
+        NULL, "w_mk23", "w_mp5", "w_m4", "w_super90", "w_cannon",
+        "w_sniper", "w_akimbo", "w_knife", "w_knife"
+    };
+    for (i = 1; i < 10; i++)
+        scr.weapon_pics[i] = R_RegisterPic(weapon_pics[i]);
+#endif
+
     scr_crosshair_changed(scr_crosshair);
     scr_font_changed(scr_font);
 }
@@ -1564,6 +1578,11 @@ void SCR_Init(void)
 #endif
 
     scr_hit_marker_time = Cvar_Get("scr_hit_marker_time", "500", 0);
+
+    // Names (and the held weapon and health) over the team arrows. Drawn
+    // only where the game sends an arrow, so players see nothing new.
+    scr_ghud_names = Cvar_Get("scr_ghud_names", "1", CVAR_ARCHIVE);
+    scr_ghud_loadout = Cvar_Get("scr_ghud_loadout", "1", CVAR_ARCHIVE);
 
     Cmd_Register(scr_cmds);
 
@@ -2765,6 +2784,274 @@ draw:
 }
 
 
+#ifdef AQTION_EXTENSION
+/*
+Names over the team arrows. The over-head arrows are not ghud elements:
+they are ordinary packet entities wearing models/indicator/arrow_*.md2,
+so the name rides the entity - each arrow is matched to the player
+standing under it and the name is projected just above the arrow, from
+lerped origins so it tracks smoothly. Arrows are only sent where the mod
+wants indicators (spectators, and teammates on servers that show them),
+so nobody gains a wallhack.
+
+scr_ghud_loadout adds the held weapon (the vwep index the mod packs into
+the player entity's skinnum) and a health bar, read from the spectator
+nameplates the mod already sends. Ammo is only networked for the chased
+player, so only that player's bar carries it.
+*/
+
+#define AN_FADE_MS      800     // the overlay lingers this long, fading
+
+// The spectator nameplates (src/action/p_hud.c). The game hands out ghud
+// slots in creation order, so the plates cannot be found by element
+// number; their geometry is fixed instead: a name is text hanging from
+// the top left or top right edge, 142 units in, on one of six rows 28
+// apart.
+#define GHUD_PLATE_X        142     // distance in from the screen edge
+#define GHUD_PLATE_Y0       59      // first row
+#define GHUD_PLATE_DY       28      // row spacing
+#define GHUD_PLATE_ROWS     6       // plates per side
+
+static struct {
+    unsigned    seen;       // cls.realtime when the arrow last matched
+    vec3_t      org;        // where the arrow was then
+    int         weapon;
+    int         hp;
+} an_last[MAX_CLIENTS];
+
+// World to hud-space pixel, through the refdef the frame was drawn with.
+static bool an_project(const vec3_t p, float *sx, float *sy)
+{
+    vec3_t fwd, right, up, rel;
+    float x, y, z, tx, ty;
+
+    AngleVectors(cl.refdef.viewangles, fwd, right, up);
+    VectorSubtract(p, cl.refdef.vieworg, rel);
+    z = DotProduct(rel, fwd);
+    if (z < 8)
+        return false;               // behind the camera, or in its face
+    x = DotProduct(rel, right);
+    y = DotProduct(rel, up);
+    tx = tanf(DEG2RAD(cl.refdef.fov_x) * 0.5f);
+    ty = tanf(DEG2RAD(cl.refdef.fov_y) * 0.5f);
+    *sx = (0.5f + 0.5f * x / (z * tx)) * scr.hud_width;
+    *sy = (0.5f - 0.5f * y / (z * ty)) * scr.hud_height;
+    return true;
+}
+
+// The health the mod already tells a spectator: each nameplate row
+// carries a GHT_FILL whose width is the player's health as a fraction of
+// 144 (p_hud.c writes ceil(health/100 * 144) there). The row holds two
+// fills: the health bar in the bright team color (max channel 220) and
+// the back bar in the muted alt color (max 110) - told apart by color,
+// which survives the position juggling the mod does as the widths
+// change. -1 when nothing is known.
+static int an_plate_health(int pid)
+{
+    const char *name = cl.clientinfo[pid].name;
+    if (!name[0])
+        return -1;
+
+    for (int i = 0; i < MAX_GHUDS; i++) {
+        const ghud_element_t *e = &cl.ghud[i];
+
+        if (!(e->flags & GHF_INUSE) || (e->flags & GHF_HIDE))
+            continue;
+        if (e->type != GHT_TEXT || !e->text[0])
+            continue;
+        if (e->anchor[1] != 0.0f || abs(e->pos[0]) != GHUD_PLATE_X)
+            continue;
+        int row = e->pos[1] - GHUD_PLATE_Y0;
+        if (row < 0 || row % GHUD_PLATE_DY ||
+            row / GHUD_PLATE_DY >= GHUD_PLATE_ROWS)
+            continue;
+        // the plate carries the name truncated to 16 characters
+        if (strncmp(e->text, name, 16))
+            continue;
+
+        int fill_y = e->pos[1] - 3;         // the fills sit at the row base
+        int best = -1;
+        for (int j = 0; j < MAX_GHUDS; j++) {
+            const ghud_element_t *f = &cl.ghud[j];
+            if (!(f->flags & GHF_INUSE) || (f->flags & GHF_HIDE))
+                continue;
+            if (f->type != GHT_FILL || f->size[1] != 24)
+                continue;
+            if (f->anchor[0] != e->anchor[0] || f->anchor[1] != 0.0f)
+                continue;
+            if (f->pos[1] != fill_y)
+                continue;
+            int bright = max(f->color[0], max(f->color[1], f->color[2]));
+            if (bright < 160)
+                continue;               // the muted back bar
+            if (f->size[0] > best)
+                best = f->size[0];
+        }
+        if (best < 0)
+            return -1;
+        return min(best * 100 / 144, 100);
+    }
+    return -1;
+}
+
+// The held weapon's icon, by the vwep index (1-9), drawn h tall at 3:2.
+static void an_draw_weapon_icon(int x, int y, int w, int h, float alpha)
+{
+    if (w < 1 || w > 9 || !scr.weapon_pics[w])
+        return;
+
+    R_SetAlpha(alpha);
+    R_DrawStretchPic(x, y, h * 3 / 2, h, scr.weapon_pics[w]);
+}
+
+static void SCR_DrawArrowNames(void)
+{
+    bool names = scr_ghud_names->integer;
+    bool loadout = scr_ghud_loadout->integer;
+    if ((!names && !loadout) || !cl.frame.valid || cls.state != ca_active)
+        return;
+
+    // which model indices the arrows wear, re-learned once a second -
+    // the configstrings move at every map change
+    static unsigned learned_at;
+    static int arrows[8];
+    static int num_arrows;
+    if (cls.realtime - learned_at > 1000) {
+        learned_at = cls.realtime;
+        num_arrows = 0;
+        for (int m = 1; m < MAX_MODELS && num_arrows < 8; m++) {
+            const char *s = cl.configstrings[cl.csr.models + m];
+            if (s[0] && !strncmp(s, "models/indicator/arrow", 22))
+                arrows[num_arrows++] = m;
+        }
+    }
+    if (!num_arrows)
+        return;
+
+    // First pass: every arrow in the frame refreshes its player's
+    // record. The overlay itself is drawn from the records, so an arrow
+    // that leaves the frame fades out where it last stood instead of
+    // vanishing between one frame and the next.
+    for (int n = cl.maxclients + 1; n < cl.csr.max_edicts; n++) {
+        const centity_t *e = &cl_entities[n];
+        if (e->serverframe != cl.frame.number)
+            continue;
+        bool is_arrow = false;
+        for (int j = 0; j < num_arrows; j++)
+            if (e->current.modelindex == arrows[j])
+                is_arrow = true;
+        if (!is_arrow)
+            continue;
+
+        vec3_t org;
+        LerpVector(e->prev.origin, e->current.origin, cl.lerpfrac, org);
+
+        // the player standing under the arrow
+        int who = -1;
+        float best = 128 * 128;
+        for (int p = 0; p < cl.maxclients; p++) {
+            const centity_t *pe = &cl_entities[p + 1];
+            if (pe->serverframe != cl.frame.number)
+                continue;
+            if (pe->current.modelindex != MODELINDEX_PLAYER)
+                continue;
+            float dx = pe->current.origin[0] - org[0];
+            float dy = pe->current.origin[1] - org[1];
+            float dz = org[2] - pe->current.origin[2];
+            if (dz < -16 || dz > 200)
+                continue;
+            float d2 = dx * dx + dy * dy;
+            if (d2 < best) {
+                best = d2;
+                who = p;
+            }
+        }
+        if (who < 0)
+            continue;
+
+        an_last[who].seen = cls.realtime;
+        VectorCopy(org, an_last[who].org);
+        int w = 0;
+        const centity_t *pe = &cl_entities[who + 1];
+        if (pe->current.modelindex2 == MODELINDEX_PLAYER)
+            w = (pe->current.skinnum >> 8) & 0xff;
+        an_last[who].weapon = (w >= 1 && w <= 9) ? w : 0;
+        int hp = an_plate_health(who);
+        if (hp < 0 && who == cl.frame.clientNum)
+            hp = cl.frame.ps.stats[STAT_HEALTH];
+        an_last[who].hp = hp;
+    }
+
+    // Second pass: draw every fresh-enough record, faded by its age.
+    float base_alpha = Cvar_ClampValue(scr_alpha, 0, 1);
+    int rh = CONCHAR_HEIGHT;
+    for (int p = 0; p < cl.maxclients; p++) {
+        if (!an_last[p].seen)
+            continue;
+        unsigned age = cls.realtime - an_last[p].seen;
+        if (age > AN_FADE_MS) {
+            an_last[p].seen = 0;
+            continue;
+        }
+        float fade = 1.0f - (float)age / AN_FADE_MS;
+
+        vec3_t above = { an_last[p].org[0], an_last[p].org[1],
+                         an_last[p].org[2] + 16 };
+        float sx, sy;
+        if (!an_project(above, &sx, &sy))
+            continue;
+
+        const char *name = cl.clientinfo[p].name;
+        int nlen = (names && name[0]) ? (int)strlen(name) : 0;
+        int w = loadout ? an_last[p].weapon : 0;
+        int hp = loadout ? an_last[p].hp : -1;
+        if (!nlen && !w && hp <= 0)
+            continue;
+
+        int namew = nlen * CONCHAR_WIDTH;
+        int iconh = rh, iconw = rh * 3 / 2;
+        int roww = namew + (w ? (nlen ? 4 : 0) + iconw : 0);
+        int x = (int)sx - roww / 2;
+        int y = (int)sy;
+        int bw = 26, bh = 3;
+
+        // one quiet gray slab behind the whole block, so the text reads
+        // over any scene
+        int boxw = max(roww, hp > 0 ? bw + 2 : 0) + 8;
+        int boxh = rh + (hp > 0 ? bh + 6 : 3);
+        R_SetAlpha(1);
+        R_DrawFill32((int)sx - boxw / 2, y - 2, boxw, boxh,
+                     MakeColor(24, 24, 24, (int)(120 * fade * base_alpha)));
+
+        R_SetAlpha(fade * base_alpha);
+        if (nlen)
+            SCR_DrawString(x, y, UI_DROPSHADOW, name);
+        if (w)
+            an_draw_weapon_icon(x + namew + (nlen ? 4 : 0), y, w, iconh,
+                                fade * base_alpha);
+        if (hp > 0) {
+            int a = (int)(220 * fade * base_alpha);
+            int bx = (int)sx - bw / 2, by = y + rh + 2;
+            float frac = min(hp, 100) / 100.0f;
+            uint32_t c = frac > 0.5f  ? MakeColor(80, 220, 80, a) :
+                         frac > 0.25f ? MakeColor(230, 200, 60, a) :
+                                        MakeColor(230, 70, 60, a);
+            R_SetAlpha(1);
+            R_DrawFill32(bx, by, (int)(bw * frac), bh, c);
+            if (p == cl.frame.clientNum) {
+                char ammo[8];
+                Q_snprintf(ammo, sizeof(ammo), "%d",
+                           cl.frame.ps.stats[STAT_AMMO]);
+                R_SetAlpha(fade * base_alpha);
+                SCR_DrawString(bx + bw + 4, by - 2, UI_DROPSHADOW, ammo);
+            }
+        }
+    }
+    R_ClearColor();
+    R_SetAlpha(base_alpha);
+}
+#endif // AQTION_EXTENSION
+
 static void SCR_Draw2D(void)
 {
     if (scr_draw2d->integer <= 0)
@@ -2795,6 +3082,9 @@ static void SCR_Draw2D(void)
 
     SCR_DrawLayout();
 #ifdef AQTION_EXTENSION
+    // Names over the team arrows, under the game's own hud elements
+    SCR_DrawArrowNames();
+
     // Draw game defined hud elements
     SCR_DrawGhud();
 

@@ -87,6 +87,8 @@
     - [scr\_chathud\_time](#scr_chathud_time)
     - [scr\_chathud\_x](#scr_chathud_x)
     - [scr\_chathud\_y](#scr_chathud_y)
+    - [scr\_ghud\_names](#scr_ghud_names)
+    - [scr\_ghud\_loadout](#scr_ghud_loadout)
     - [ch\_health](#ch_health)
     - [ch\_red; ch\_green; ch\_blue](#ch_red-ch_green-ch_blue)
     - [ch\_alpha](#ch_alpha)
@@ -874,6 +876,16 @@ Absolute value of this cvar specifies vertical placement of the chat
 HUD, counted in pixels from the screen edge. Negative values align graph
 to the bottom edge of the screen intead of the top edge. Default value
 is -64.
+
+### scr\_ghud\_names  
+Draws the player's name over each team indicator arrow the game sends
+(spectators, and teammates on servers that show them). Default value
+is 1.
+
+### scr\_ghud\_loadout  
+Adds the held weapon's icon and a health bar to the arrow overlay.
+Health is read from the spectator nameplates; ammo is shown for the
+chased player only. Default value is 1.
 
 ### ch\_health  
 Enables dynamic crosshair coloring based on the health statistic seen in
